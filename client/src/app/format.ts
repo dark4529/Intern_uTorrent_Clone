@@ -33,17 +33,17 @@ export function statusText(t: Torrent): string {
   }
 }
 
-@Pipe({ name: 'bytes', standalone: true })
+@Pipe({ name: 'bytes' })
 export class BytesPipe implements PipeTransform {
   transform(n: number | null | undefined, blankZero = false): string { return n === null || n === undefined || (blankZero && n === 0) ? '' : formatBytes(n); }
 }
 
-@Pipe({ name: 'speed', standalone: true })
+@Pipe({ name: 'speed' })
 export class SpeedPipe implements PipeTransform {
   transform(n: number, blankZero = true): string { return n === 0 && blankZero ? '' : `${formatBytes(n)}/s`; }
 }
 
-@Pipe({ name: 'duration', standalone: true })
+@Pipe({ name: 'duration' })
 export class DurationPipe implements PipeTransform {
   transform(s: number | null | undefined): string { return s === null || s === undefined ? '' : formatDuration(s); }
 }

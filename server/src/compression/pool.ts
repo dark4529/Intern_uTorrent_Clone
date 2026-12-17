@@ -1,4 +1,4 @@
-import { availableParallelism } from 'node:os';
+import { cpus } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import type { Task } from './worker.js';
 
@@ -12,7 +12,7 @@ export class WorkerPool {
   private readonly running = new Map<number, Pending>();
   private nextId = 1;
 
-  constructor(readonly size = Math.max(1, Math.floor(availableParallelism() / 2))) {}
+  constructor(readonly size = Math.max(1, Math.floor(cpus().length / 2))) {}
 
   run(task: Task): Promise<Buffer> {
     return new Promise((resolve, reject) => {
@@ -35,7 +35,7 @@ export class WorkerPool {
           task.catch(() => undefined); // may fail before its turn; the await below reports it
           window.push(task);
         }
-        signal?.throwIfAborted();
+        if (signal?.aborted) throw signal.reason;
         const result = await window[0];
         window.shift();
         await consume(result, i);

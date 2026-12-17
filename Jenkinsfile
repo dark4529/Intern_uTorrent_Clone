@@ -1,14 +1,15 @@
-// Runs for every new commit on main. Jenkins looks for one every two minutes (see jenkins/casc.yaml).
+// Runs for every new commit on main, with Node.js 16. Jenkins looks for one every two minutes (see jenkins/casc.yaml).
 pipeline {
   agent any
   options {
     disableConcurrentBuilds()
-    timeout(time: 30, unit: 'MINUTES')
+    timeout(time: 90, unit: 'MINUTES')
     buildDiscarder(logRotator(numToKeepStr: '20'))
   }
   stages {
     stage('Install') {
       steps {
+        bat 'node -v'
         bat 'npm --prefix server ci'
         bat 'npm --prefix client ci'
       }
@@ -23,7 +24,7 @@ pipeline {
       steps { bat 'vercel deploy --prod --yes --project %VERCEL_PROJECT% --scope %VERCEL_SCOPE%' }
     }
     stage('Check') {
-      steps { bat 'curl --fail --silent --show-error --retry 5 --retry-all-errors --output NUL --write-out "%%{http_code} %%{url_effective}" %WEB_ORIGIN%' }
+      steps { bat 'curl --fail --silent --show-error --retry 12 --retry-delay 5 --retry-all-errors --output NUL --write-out "%%{http_code} %%{url_effective}" %WEB_URL%/health' }
     }
   }
 }

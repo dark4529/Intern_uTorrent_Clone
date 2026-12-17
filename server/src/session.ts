@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, rm, rmdir, stat, statfs } from 'node:fs/promises';
+import { mkdir, rm, rmdir, stat } from 'node:fs/promises';
 import { createServer, Server } from 'node:net';
 import { isAbsolute, join, resolve } from 'node:path';
 import { decompressFile, isChunked } from './compression/codec.js';
@@ -8,6 +8,7 @@ import { WorkerPool } from './compression/pool.js';
 import type { EventStore } from './db/mongo.js';
 import type { Repository, TorrentRow } from './db/mysql.js';
 import { Dht } from './discovery/dht.js';
+import { FreeSpaceMeter } from './disk.js';
 import { PeerSession } from './engine/peer-session.js';
 import { TokenBucketLimiter } from './engine/rate.js';
 import { EngineContext, PieceReport, Torrent, TorrentListener } from './engine/torrent.js';
@@ -32,6 +33,8 @@ export interface SessionConfig {
   dataDir: string;
   trackers: string[];
   dhtBootstrap: { host: string; port: number }[];
+  /** Talk only to programs on this computer, whatever a magnet link or tracker says. */
+  localOnly: boolean;
 }
 
 export interface Extraction { state: 'queued' | 'running' | 'done' | 'error'; done: number; total: number; error?: string }
@@ -59,6 +62,7 @@ export class Session implements TorrentListener {
   private readonly up = new TokenBucketLimiter();
   private readonly down = new TokenBucketLimiter();
   private readonly banned = new Set<string>();
+  private readonly disk = new FreeSpaceMeter();
   private readonly context: { -readonly [K in keyof EngineContext]: EngineContext[K] };
   private readonly dht: Dht;
   private readonly server: Server;
@@ -77,7 +81,7 @@ export class Session implements TorrentListener {
     this.context = {
       peerId: Buffer.concat([Buffer.from('-KB1000-'), randomBytes(12)]),
       listenPort: config.peerPort, dht: this.dht, pool: this.pool, up: this.up, down: this.down,
-      maxPeers: 50, uploadSlots: 4, stateDir: join(config.dataDir, 'state'),
+      maxPeers: 50, uploadSlots: 4, localOnly: config.localOnly, stateDir: join(config.dataDir, 'state'),
       isBanned: (host, port) => this.banned.has(`${host}:${port}`),
       ban: (host, port) => { this.banned.add(`${host}:${port}`); },
     };
@@ -396,12 +400,11 @@ export class Session implements TorrentListener {
   async stats() {
     const all = [...this.entries.values()].map((e) => e.torrent);
     const sum = (f: (t: Torrent) => number): number => all.reduce((n, t) => n + f(t), 0);
-    const disk = await statfs(this.settings.download_dir).catch(() => undefined);
     return {
       dl_speed_bps: sum((t) => t.down.speed), ul_speed_bps: sum((t) => t.up.speed),
       downloaded: sum((t) => t.downloaded), uploaded: sum((t) => t.uploaded),
       dht_nodes: this.dht.nodeCount, peers_connected: sum((t) => t.peers.size),
-      disk_free: disk ? disk.bavail * disk.bsize : 0, listen_port: this.config.peerPort,
+      disk_free: this.disk.read(this.settings.download_dir), listen_port: this.config.peerPort,
     };
   }
 

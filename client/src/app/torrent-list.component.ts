@@ -1,9 +1,7 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
-import { ApiService, CLIENT_URL, HOSTED } from './api.service';
-import { BytesPipe, DurationPipe, SpeedPipe, statusText } from './format';
-import { IconComponent } from './icon.component';
+import { Component } from '@angular/core';
+import { ApiService } from './api.service';
+import { statusText } from './format';
 import { Torrent } from './models';
-import { ResizableDirective } from './resizable.directive';
 import { Menu, StoreService } from './store.service';
 
 interface Column { id: string; title: string; width: number; align?: 'num' | 'mid'; value: (t: Torrent) => string | number }
@@ -27,75 +25,68 @@ const COLUMNS: Column[] = [
 
 @Component({
   selector: 'app-torrent-list',
-  imports: [IconComponent, BytesPipe, SpeedPipe, DurationPipe, ResizableDirective],
-  changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <div class="scroll" tabindex="0" (keydown)="onKey($event)" (click)="store.selection.set(empty)" (contextmenu)="$event.preventDefault()">
+    <div class="scroll" tabindex="0" (keydown)="onKey($event)" (click)="store.selection = empty" (contextmenu)="$event.preventDefault()">
       <table class="grid" (click)="$event.stopPropagation()">
         <thead><tr>
-          @for (c of columns; track c.id) {
-            <th resizable class="sortable" [class]="c.align ?? ''" [style.width.px]="c.width" (click)="sortBy(c.id)"
-                [attr.aria-sort]="sort().id === c.id ? (sort().down ? 'descending' : 'ascending') : null">{{ c.title }}@if (sort().id === c.id) {<span class="arrow">{{ sort().down ? '▾' : '▴' }}</span>}</th>
-          }
+          <th *ngFor="let c of columns" resizable class="sortable" [class]="c.align || ''" [style.width.px]="c.width" (click)="sortBy(c.id)"
+              [attr.aria-sort]="sort.id === c.id ? (sort.down ? 'descending' : 'ascending') : null">{{ c.title }}<span *ngIf="sort.id === c.id" class="arrow">{{ sort.down ? '▾' : '▴' }}</span></th>
           <th></th>
         </tr></thead>
         <tbody>
-          @for (t of rows(); track t.info_hash; let i = $index) {
-            <tr [class.selected]="store.selection().has(t.info_hash)" (mousedown)="select($event, t, i)" (dblclick)="open(t)" (contextmenu)="contextMenu($event, t)">
-              <td class="num">{{ order().get(t.info_hash) }}</td>
-              <td [title]="t.name"><span class="name"><app-icon [name]="icon(t).name" [solid]="icon(t).solid" [style.color]="icon(t).color"/>{{ t.name }}</span></td>
-              <td class="num">{{ t.size | bytes: true }}</td>
-              <td class="num">{{ t.original_size | bytes }}</td>
-              <td><div class="bar" [class]="tone(t)" [title]="t.error ?? ''"><i [style.width.%]="fill(t) * 100"></i><span>{{ status(t) }}</span></div></td>
-              <td class="num">{{ t.dl_speed_bps | speed }}</td>
-              <td class="num">{{ t.ul_speed_bps | speed }}</td>
-              <td class="num">{{ t.eta === null ? (t.state === 'DOWNLOADING' ? '∞' : '') : (t.eta | duration) }}</td>
-              <td class="mid">{{ t.seeds_connected }} ({{ t.seeds_swarm }})</td>
-              <td class="mid">{{ t.peers_connected }} ({{ t.peers_swarm }})</td>
-              <td class="num">{{ t.ratio.toFixed(2) }}</td>
-              <td class="num">{{ t.swarm_availability.toFixed(2) }}</td>
-              <td>{{ t.label }}</td>
-              <td>{{ date(t.added_at) }}</td>
-              <td></td>
-            </tr>
-          }
+          <tr *ngFor="let t of rows; trackBy: byHash; let i = index" [class.selected]="store.selection.has(t.info_hash)" (mousedown)="select($event, t, i)" (dblclick)="open(t)" (contextmenu)="contextMenu($event, t)">
+            <td class="num">{{ t.number }}</td>
+            <td [title]="t.name"><span class="name"><app-icon [name]="icon(t).name" [solid]="icon(t).solid" [style.color]="icon(t).color"></app-icon>{{ t.name }}</span></td>
+            <td class="num">{{ t.size | bytes: true }}</td>
+            <td class="num">{{ t.original_size | bytes }}</td>
+            <td><div class="bar" [class]="tone(t)" [title]="t.error || ''"><i [style.width.%]="fill(t) * 100"></i><span>{{ status(t) }}</span></div></td>
+            <td class="num">{{ t.dl_speed_bps | speed }}</td>
+            <td class="num">{{ t.ul_speed_bps | speed }}</td>
+            <td class="num">{{ t.eta === null ? (t.state === 'DOWNLOADING' ? '∞' : '') : (t.eta | duration) }}</td>
+            <td class="mid">{{ t.seeds_connected }} ({{ t.seeds_swarm }})</td>
+            <td class="mid">{{ t.peers_connected }} ({{ t.peers_swarm }})</td>
+            <td class="num">{{ t.ratio.toFixed(2) }}</td>
+            <td class="num">{{ t.swarm_availability.toFixed(2) }}</td>
+            <td>{{ t.label }}</td>
+            <td>{{ date(t.added_at) }}</td>
+            <td></td>
+          </tr>
         </tbody>
       </table>
-      @if (rows().length === 0) {
-        <div class="empty">{{ emptyText() }}</div>
-      }
+      <div *ngIf="rows.length === 0" class="empty">{{ emptyText }}</div>
     </div>`,
-  styles: `
+  styles: [`
     :host { display: block; min-height: 0; background: var(--surface); }
     .scroll { height: 100%; overflow: auto; outline: none; }
     .name { display: flex; align-items: center; gap: 5px; }
     .arrow { margin-left: 4px; font-size: 10px; color: var(--text-soft); }
-  `,
+  `],
 })
 export class TorrentListComponent {
-  readonly store = inject(StoreService);
-  private readonly api = inject(ApiService);
   readonly columns = COLUMNS;
   readonly empty: ReadonlySet<string> = new Set();
-  readonly sort = signal({ id: 'number', down: false });
+  sort = { id: 'number', down: false };
   readonly status = statusText;
   private anchor = 0;
 
-  readonly emptyText = computed(() => {
-    if (!this.store.stats()) return HOSTED ? `No client found at ${CLIENT_URL}. Start it on this computer, and allow this page to access the local network if the browser asks.` : 'Connecting...';
-    return this.store.torrents().length ? 'No torrents match this view.' : 'No torrents. Use File > Create New Torrent to share a file, or File > Add Torrent from URL to download one.';
-  });
-  readonly order = computed(() => new Map(this.store.torrents().map((t, i) => [t.info_hash, i + 1])));
-  readonly rows = computed(() => {
-    const { id, down } = this.sort();
+  constructor(readonly store: StoreService, private readonly api: ApiService) {}
+
+  get emptyText(): string {
+    if (!this.store.stats) return 'Connecting...';
+    return this.store.torrents.length ? 'No torrents match this view.' : 'No torrents. Use File > Create New Torrent to share a file, or File > Add Torrent from URL to download one.';
+  }
+  /** The visible torrents in the chosen order, each with its position in the full list. */
+  get rows(): (Torrent & { number: number })[] {
+    const { id, down } = this.sort;
     const { value } = COLUMNS.find((c) => c.id === id)!;
-    return [...this.store.visible()].sort((a, b) => {
+    return this.store.visible.map((t) => ({ ...t, number: this.store.torrents.indexOf(t) + 1 })).sort((a, b) => {
       const x = value(a), y = value(b);
       return (x < y ? -1 : x > y ? 1 : 0) * (down ? -1 : 1);
     });
-  });
+  }
+  byHash(_index: number, t: Torrent): string { return t.info_hash; }
 
-  sortBy(id: string): void { this.sort.update((s) => ({ id, down: s.id === id && !s.down })); }
+  sortBy(id: string): void { this.sort = { id, down: this.sort.id === id && !this.sort.down }; }
 
   fill(t: Torrent): number { return t.extract_progress ?? t.check_progress ?? t.progress; }
 
@@ -120,45 +111,45 @@ export class TorrentListComponent {
   date(s: string): string { return new Date(s).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }); }
 
   select(e: MouseEvent, t: Torrent, index: number): void {
-    const current = this.store.selection();
+    const current = this.store.selection;
     if (e.button === 2 && current.has(t.info_hash)) return; // a right click keeps a multiple selection
     if (e.shiftKey) {
       const [a, b] = [this.anchor, index].sort((x, y) => x - y);
-      this.store.selection.set(new Set(this.rows().slice(a, b + 1).map((r) => r.info_hash)));
+      this.store.selection = new Set(this.rows.slice(a, b + 1).map((r) => r.info_hash));
       return;
     }
     this.anchor = index;
-    if (!e.ctrlKey) { this.store.selection.set(new Set([t.info_hash])); return; }
+    if (!e.ctrlKey) { this.store.selection = new Set([t.info_hash]); return; }
     const next = new Set(current);
     if (!next.delete(t.info_hash)) next.add(t.info_hash);
-    this.store.selection.set(next);
+    this.store.selection = next;
   }
 
   onKey(e: KeyboardEvent): void {
-    const rows = this.rows();
-    const current = this.store.current();
-    if (e.key === 'a' && e.ctrlKey) this.store.selection.set(new Set(rows.map((r) => r.info_hash)));
-    else if (e.key === 'Delete' && current) this.store.dialog.set({ kind: 'remove', hashes: [...this.store.selection()] });
+    const rows = this.rows;
+    const current = this.store.current;
+    if (e.key === 'a' && e.ctrlKey) this.store.selection = new Set(rows.map((r) => r.info_hash));
+    else if (e.key === 'Delete' && current) this.store.dialog = { kind: 'remove', hashes: Array.from(this.store.selection) };
     else if (e.key === 'Enter' && current) this.open(current);
     else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {
       const at = rows.findIndex((r) => r.info_hash === current?.info_hash);
       this.anchor = Math.min(rows.length - 1, Math.max(0, at + (e.key === 'ArrowDown' ? 1 : -1)));
-      this.store.selection.set(new Set([rows[this.anchor].info_hash]));
+      this.store.selection = new Set([rows[this.anchor].info_hash]);
     } else return;
     e.preventDefault();
   }
 
   /** Double click: finish adding it, or toggle between started and stopped. */
   open(t: Torrent): void {
-    if (t.state === 'AWAITING_SELECTION' || t.state === 'RESOLVING_METADATA') this.store.dialog.set({ kind: 'add', hash: t.info_hash });
+    if (t.state === 'AWAITING_SELECTION' || t.state === 'RESOLVING_METADATA') this.store.dialog = { kind: 'add', hash: t.info_hash };
     else this.store.act(['STOPPED', 'PAUSED', 'FINISHED', 'ERROR'].includes(t.state) ? 'start' : 'stop', [t.info_hash]);
   }
 
   contextMenu(e: MouseEvent, t: Torrent): void {
-    const s = this.store, hashes = [...s.selection()], one = hashes.length === 1;
+    const s = this.store, hashes = Array.from(s.selection), one = hashes.length === 1;
     const waiting = t.state === 'AWAITING_SELECTION' || t.state === 'RESOLVING_METADATA';
     const items: Menu = [
-      ...(waiting && one ? [{ label: 'Select Files...', bold: true, action: () => s.dialog.set({ kind: 'add', hash: t.info_hash }) }, null] : []),
+      ...(waiting && one ? [{ label: 'Select Files...', bold: true, action: () => { s.dialog = { kind: 'add', hash: t.info_hash }; } }, null] : []),
       { label: 'Start', action: () => s.act('start') },
       { label: 'Pause', action: () => s.act('pause') },
       { label: 'Stop', action: () => s.act('stop') },
@@ -168,13 +159,13 @@ export class TorrentListComponent {
       null,
       { label: 'Extract Compressed Files', disabled: t.original_size === null, action: () => s.act('extract') },
       { label: 'Download in Sequential Order', checked: t.sequential, action: () => void s.attempt(() => Promise.all(hashes.map((h) => this.api.update(h, { sequential: !t.sequential })))) },
-      { label: 'Speed Limits...', action: () => s.dialog.set({ kind: 'limits', hashes }) },
-      { label: 'Label...', action: () => s.dialog.set({ kind: 'label', hashes }) },
+      { label: 'Speed Limits...', action: () => { s.dialog = { kind: 'limits', hashes }; } },
+      { label: 'Label...', action: () => { s.dialog = { kind: 'label', hashes }; } },
       null,
       { label: 'Force Re-Check', disabled: t.total_size === 0, action: () => s.act('recheck') },
       { label: 'Update Tracker', action: () => s.act('announce') },
       null,
-      { label: 'Remove...', action: () => s.dialog.set({ kind: 'remove', hashes }) },
+      { label: 'Remove...', action: () => { s.dialog = { kind: 'remove', hashes }; } },
     ];
     s.openMenu(e, items);
   }

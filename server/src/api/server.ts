@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import type { EventStore } from '../db/mongo.js';
 import type { Repository } from '../db/mysql.js';
@@ -9,7 +9,7 @@ import type { Session } from '../session.js';
 import type { UploadStore } from '../uploads.js';
 import { details, files, peers, pieces, summary, trackers } from './views.js';
 
-interface Deps { session: Session; uploads: UploadStore; db: Repository; events: EventStore; nodeName: string; staticDir: string; webOrigins: string[] }
+interface Deps { session: Session; uploads: UploadStore; db: Repository; events: EventStore; nodeName: string; staticDir: string; browseRoot?: string }
 
 const wrap = (fn: (req: Request, res: Response) => unknown) => (req: Request, res: Response, next: NextFunction): void => {
   Promise.resolve().then(() => fn(req, res)).catch(next);
@@ -29,45 +29,36 @@ const SETTINGS = ['download_dir', 'ul_limit_bps', 'dl_limit_bps', 'max_peers', '
 
 /**
  * The API can read and delete local files and has no login. Binding to loopback keeps other
- * computers out; these checks keep out other web sites open in the same browser, except the
- * hosted copies of the interface listed in WEB_ORIGIN.
+ * computers out; these checks keep out other web sites open in the same browser.
  */
-export function trustedPagesOnly(webOrigins: string[]) {
-  const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/;
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const origin = req.headers.origin;
-    const hosted = origin !== undefined && webOrigins.includes(origin);
-    const trusted = origin === undefined || hosted || (URL.canParse(origin) && local.test(new URL(origin).host));
-    if (!local.test(req.headers.host ?? '') || !trusted) {
-      res.status(403).json({ error: 'Requests are only accepted from this computer' });
-      return;
-    }
-    if (hosted) {
-      res.set({ 'Access-Control-Allow-Origin': origin, Vary: 'Origin' });
-      if (req.method === 'OPTIONS') {
-        res.set({
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE', 'Access-Control-Allow-Headers': 'Content-Type',
-          'Access-Control-Allow-Private-Network': 'true', 'Access-Control-Max-Age': '600',
-        }).status(204).end();
-        return;
-      }
-    }
-    next();
-  };
+export function sameMachineOnly(req: Request, res: Response, next: NextFunction): void {
+  const local = /^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?$/;
+  const { host, origin } = req.headers;
+  if (!local.test(host ?? '') || (origin !== undefined && !local.test(origin))) {
+    res.status(403).json({ error: 'Requests are only accepted from this computer' });
+    return;
+  }
+  next();
 }
 
 export function createApi(d: Deps): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(trustedPagesOnly(d.webOrigins));
+  app.use(sameMachineOnly);
   const api = express.Router();
   const json = express.json({ limit: '32mb' });
   const { session } = d;
 
+  const allowed = (path: string): boolean => {
+    if (!d.browseRoot) return true;
+    const rest = relative(d.browseRoot, resolve(path));
+    return rest === '' || (rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
+  };
+
   // ---- live updates --------------------------------------------------------
 
   api.get('/stream', (req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
     const push = async (): Promise<void> => {
       const state = { node: d.nodeName, torrents: session.list().map(summary), jobs: session.jobs.views, stats: await session.stats() };
       res.write(`data: ${JSON.stringify(state)}\n\n`);
@@ -176,6 +167,7 @@ export function createApi(d: Deps): express.Express {
     const upload = optional(b['upload_id'], (v) => string(v, 'upload_id'));
     const source = upload ? d.uploads.finish(upload) : string(b['source'], 'source').trim();
     if (!isAbsolute(source)) throw new UserError('Choose a file or a folder');
+    if (!upload && !allowed(source)) throw new UserError(`Choose something inside ${d.browseRoot}`, 403);
     res.status(201).json(await session.createTorrent({
       source, staged: upload !== undefined, compress: b['compress'] !== false, level, trackers: urls, pieceLength, comment, private: b['private'] === true,
     }));
@@ -194,11 +186,11 @@ export function createApi(d: Deps): express.Express {
   /** Folder listing for the file picker: a web page cannot learn a local path by itself. */
   api.get('/fs', wrap(async (req, res) => {
     const path = typeof req.query['path'] === 'string' ? req.query['path'] : '';
-    if (!path && process.platform === 'win32') {
+    if (!path && process.platform === 'win32' && !d.browseRoot) {
       const drives = Array.from({ length: 26 }, (_, i) => `${String.fromCharCode(65 + i)}:\\`).filter((x) => existsSync(x));
       return res.json({ path: '', parent: null, entries: drives.map((x) => ({ name: x, path: x, folder: true, size: 0 })) });
     }
-    const dir = resolve(path || '/');
+    const dir = allowed(path || '/') ? resolve(path || '/') : d.browseRoot!;
     const listed = await readdir(dir, { withFileTypes: true }).catch(() => { throw new UserError(`Cannot open ${dir}`); });
     const entries = await Promise.all(listed.filter((e) => e.isDirectory() || e.isFile()).map(async (e) => {
       const full = join(dir, e.name);
@@ -206,8 +198,8 @@ export function createApi(d: Deps): express.Express {
       return { name: e.name, path: full, folder: e.isDirectory(), size: info?.size ?? 0 };
     }));
     entries.sort((a, b) => Number(b.folder) - Number(a.folder) || a.name.localeCompare(b.name, 'en', { numeric: true }));
-    const top = dirname(dir) === dir;
-    return res.json({ path: dir, name: basename(dir), parent: top ? (process.platform === 'win32' ? '' : null) : dirname(dir), entries });
+    const top = dirname(dir) === dir || dir === d.browseRoot;
+    return res.json({ path: dir, name: basename(dir), parent: top ? (process.platform === 'win32' && !d.browseRoot ? '' : null) : dirname(dir), entries });
   }));
 
   api.use((_req, res) => { res.status(404).json({ error: 'Not found' }); });

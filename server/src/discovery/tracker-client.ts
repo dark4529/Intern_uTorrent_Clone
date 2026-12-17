@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
+import { get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
 import { decode, isDict } from '../bencode/bencode.js';
 import { decodeCompactPeers } from '../engine/wire.js';
 
@@ -40,9 +42,7 @@ const binary = (b: Buffer): string => [...b].map((x) => `%${x.toString(16).padSt
 async function announceHttp(u: URL, p: AnnounceParams): Promise<AnnounceResult> {
   const query = `info_hash=${binary(p.infoHash)}&peer_id=${binary(p.peerId)}&port=${p.port}&uploaded=${p.uploaded}` +
     `&downloaded=${p.downloaded}&left=${p.left}&compact=1&numwant=${p.numWant}${p.event ? `&event=${p.event}` : ''}`;
-  const res = await fetch(`${u.href}${u.search ? '&' : '?'}${query}`, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = decode(Buffer.from(await res.arrayBuffer()));
+  const body = decode(await download(`${u.href}${u.search ? '&' : '?'}${query}`));
   if (!isDict(body)) throw new Error('invalid tracker response');
   if (Buffer.isBuffer(body['failure reason'])) throw new Error(body['failure reason'].toString('utf8'));
   const num = (k: string, fallback: number): number => (typeof body[k] === 'number' ? body[k] : fallback);
@@ -53,13 +53,28 @@ async function announceHttp(u: URL, p: AnnounceParams): Promise<AnnounceResult> 
   return { interval: num('interval', 1800), seeders: num('complete', 0), leechers: num('incomplete', 0), peers };
 }
 
+function download(url: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const req = (url.startsWith('https:') ? httpsGet : httpGet)(url, (res) => {
+      if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (c: Buffer) => { chunks.push(c); if ((size += c.length) > 1024 * 1024) req.destroy(new Error('tracker response is too large')); });
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    });
+    req.setTimeout(15_000, () => req.destroy(new Error('tracker timed out')));
+    req.on('error', reject);
+  });
+}
+
 /** BEP-15: connect to obtain a connection id, then announce with it. */
 async function announceUdp(u: URL, p: AnnounceParams): Promise<AnnounceResult> {
   const socket = createSocket('udp4');
   try {
     await new Promise<void>((resolve, reject) => {
       socket.once('error', reject);
-      socket.connect(Number(u.port) || 80, u.hostname, resolve);
+      socket.connect(Number(u.port) || 80, u.hostname, ((e?: Error) => (e ? reject(new Error('tracker address not found')) : resolve())) as () => void);
     });
 
     const connect = Buffer.alloc(16);

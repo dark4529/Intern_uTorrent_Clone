@@ -1,15 +1,12 @@
-import { ChangeDetectionStrategy, Component, inject, input } from '@angular/core';
+import { Component } from '@angular/core';
 import { ApiService } from '../api.service';
-import { BytesPipe, SpeedPipe } from '../format';
-import { poll } from '../poll';
-import { ResizableDirective } from '../resizable.directive';
+import { Peer } from '../models';
+import { PollingTab } from './polling-tab';
 
 @Component({
   selector: 'app-peers-tab',
-  imports: [BytesPipe, SpeedPipe, ResizableDirective],
-  changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    @if (peers(); as list) {
+    <ng-container *ngIf="data as list">
       <table class="grid">
         <thead><tr>
           <th resizable style="width: 150px">IP</th><th resizable style="width: 130px">Client</th>
@@ -18,22 +15,20 @@ import { ResizableDirective } from '../resizable.directive';
           <th resizable class="num" style="width: 60px">Reqs</th><th resizable class="num" style="width: 86px">Downloaded</th><th resizable class="num" style="width: 86px">Uploaded</th><th></th>
         </tr></thead>
         <tbody>
-          @for (p of list; track p.ip + p.port) {
-            <tr>
-              <td>{{ p.ip }}:{{ p.port }}</td><td>{{ p.client }}</td><td>{{ p.flags }}</td>
-              <td><div class="bar" [class.green]="p.progress === 1"><i [style.width.%]="p.progress * 100"></i><span>{{ (p.progress * 100).toFixed(1) }}%</span></div></td>
-              <td class="num">{{ p.dl_speed_bps | speed }}</td><td class="num">{{ p.ul_speed_bps | speed }}</td>
-              <td class="num">{{ p.requests || '' }}</td>
-              <td class="num">{{ p.downloaded | bytes: true }}</td><td class="num">{{ p.uploaded | bytes: true }}</td><td></td>
-            </tr>
-          }
+          <tr *ngFor="let p of list; trackBy: byAddress">
+            <td>{{ p.ip }}:{{ p.port }}</td><td>{{ p.client }}</td><td>{{ p.flags }}</td>
+            <td><div class="bar" [class.green]="p.progress === 1"><i [style.width.%]="p.progress * 100"></i><span>{{ (p.progress * 100).toFixed(1) }}%</span></div></td>
+            <td class="num">{{ p.dl_speed_bps | speed }}</td><td class="num">{{ p.ul_speed_bps | speed }}</td>
+            <td class="num">{{ p.requests || '' }}</td>
+            <td class="num">{{ p.downloaded | bytes: true }}</td><td class="num">{{ p.uploaded | bytes: true }}</td><td></td>
+          </tr>
         </tbody>
       </table>
-      @if (list.length === 0) { <div class="empty">No peers are connected.</div> }
-    }`,
+      <div *ngIf="list.length === 0" class="empty">No peers are connected.</div>
+    </ng-container>`,
 })
-export class PeersTabComponent {
-  readonly hash = input.required<string>();
-  private readonly api = inject(ApiService);
-  readonly peers = poll(() => this.hash(), (h) => this.api.peers(h));
+export class PeersTabComponent extends PollingTab<Peer[]> {
+  constructor(private readonly api: ApiService) { super(); }
+  protected load(): Promise<Peer[]> { return this.api.peers(this.hash); }
+  byAddress(_i: number, p: Peer): string { return `${p.ip}:${p.port}`; }
 }

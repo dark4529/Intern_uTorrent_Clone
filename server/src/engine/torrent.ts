@@ -31,6 +31,7 @@ export interface EngineContext {
   readonly maxPeers: number;
   readonly uploadSlots: number;
   readonly stateDir: string;
+  readonly localOnly: boolean;
   isBanned(host: string, port: number): boolean;
   ban(host: string, port: number): void;
 }
@@ -404,6 +405,7 @@ export class Torrent implements PeerOwner {
   private async announceTo(t: TrackerState, event?: AnnounceEvent): Promise<void> {
     t.status = 'updating';
     try {
+      if (this.ctx.localOnly && new URL(t.url).hostname !== '127.0.0.1') throw new Error('only the local tracker is allowed here');
       const r = await announce(t.url, {
         infoHash: this.infoHash, peerId: this.peerId, port: this.listenPort, event, numWant: 50,
         uploaded: this.up.total, downloaded: this.down.total,
@@ -433,6 +435,7 @@ export class Torrent implements PeerOwner {
   addCandidate(host: string, port: number, source: string): void {
     const k = `${host}:${port}`;
     if (this.candidates.has(k) || this.candidates.size >= MAX_CANDIDATES || port < 1 || port > 65535) return;
+    if (this.ctx.localOnly && host !== '127.0.0.1') return;
     this.candidates.set(k, { host, port, source, nextTry: 0, failures: 0 });
   }
 

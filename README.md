@@ -6,48 +6,51 @@ The BitTorrent engine is written from scratch; no torrent library is used.
 
 | Technology | Used for |
 |---|---|
-| Angular 19 | Web interface |
-| Node.js 20, TypeScript | Client, tracker, compression, API |
+| Angular 11 | Web interface |
+| Node.js 16, TypeScript | Client, tracker, compression, API |
 | MySQL / MariaDB | Torrents, files and priorities, trackers, jobs, settings |
 | MongoDB | Torrent metadata, piece history, logs, speed samples, the tracker's list of peers |
 
 ## Local version and Vercel version
 
-It is the same Angular interface. Only the place the page is loaded from differs. The client, the tracker
-and the databases always run on your own computer.
+Both run the same code. Locally, each part runs directly on your computer. On Vercel, all parts run
+together in one container.
 
-    Local     browser  -- page and API -->  http://localhost:3001  (client)
+    Local     browser --> http://localhost:3001              client peer1 --+-- tracker
+              browser --> http://localhost:3002              client peer2 --+   MySQL, MongoDB
 
-    Vercel    browser  -- page ---------->  https://utorrent-clone.vercel.app
-              browser  -- API ----------->  http://localhost:3001  (the same client)
+    Vercel    browser --> https://utorrent-clone.vercel.app
+                            |  one container
+                            gateway (password) --> client peer1 --+-- tracker
+                                               --> client peer2 --+   MariaDB, MongoDB
 
 | | Local | Vercel |
 |---|---|---|
 | Address of peer1 | http://localhost:3001 | https://utorrent-clone.vercel.app |
-| Address of peer2 | http://localhost:3002 | https://utorrent-clone.vercel.app/?client=3002 |
-| Who delivers the page | The client (Express, from `client/dist`) | Vercel |
-| Who does the work | The client on this computer | The client on this computer |
-| `npm start` needed | Yes, otherwise the page does not open | Yes, otherwise the page shows "No client found" |
-| Internet needed | No | Yes, to load the page |
-| Browser permission | None | Chrome asks to allow local network access |
-| Setting needed | None | `WEB_ORIGIN` in `.env` |
-| New version | `npm run build`, then `npm start` again | Jenkins deploys it after a commit |
+| Address of peer2 | http://localhost:3002 | https://utorrent-clone.vercel.app/peer2/ |
+| Where everything runs | Your computer | One container at Vercel |
+| Databases | Your MySQL and MongoDB | MariaDB and MongoDB inside the container |
+| Password | None; reachable only from this computer | Yes, because it is on the internet |
+| Data | Kept | Deleted when the container stops: after 5 minutes without visitors, or with a new version |
+| File size | 20 GB | Small files only. A 600 MB sample series is included |
+| Other computers as peers | Possible, see "Security and limits" | No. Vercel accepts only web requests from outside |
+| Start | `npm start` | By itself, with the first visitor |
 
-**Why not everything on Vercel?** Vercel runs server code as functions with a time limit. They cannot
-accept TCP or UDP connections from other peers and have no permanent disk for a 20 GB file. A torrent
-client needs all of these.
+**Why a container?** Vercel's own Node.js versions start at 22, and its normal functions are meant for short
+requests. A container brings its own Node.js 16 and can run several programs that keep working together.
 
 **Where the difference is in the code:**
 
-- `client/src/app/api.service.ts`: `HOSTED` is true when the page was not loaded from localhost. `BASE` is
-  then `http://localhost:3001/api/v1` instead of `/api/v1`.
-- `server/src/api/server.ts`: `trustedPagesOnly()` accepts local pages and the address in `WEB_ORIGIN`, and
-  answers every other website with 403.
-- `vercel.json`: tells Vercel to build only the `client` folder.
+- `Dockerfile` builds the container, `scripts/container.sh` starts the databases and the application in it.
+- `server/src/gateway.ts` exists only for Vercel. It asks for the password and passes `/` to peer1 and
+  `/peer2/` to peer2.
+- `BROWSE_ROOT` limits the file picker to the sample folder, and `LOCAL_ONLY` stops the clients from
+  contacting anyone outside the container. Both are set in the `Dockerfile`.
 
 ## Running it
 
-Requirements: Node.js 20, MySQL or MariaDB, and MongoDB, all running directly on the computer.
+Requirements: Node.js 16, MySQL or MariaDB, and MongoDB, all running directly on the computer. Newer
+versions of Node.js can run the program, but Angular 11 cannot be built with them.
 
 1. Copy `.env.example` to `.env` and set the database connection.
 2. `npm run setup` (once: installs packages and builds)
@@ -76,7 +79,8 @@ Generate the data beforehand. Existing files are never overwritten.
    `.gz` is extracted automatically.
 4. **One episode.** Share `samples/My Series` the same way. On peer2 click Select None, tick one episode,
    OK. Only the pieces of that episode turn green.
-5. **Vercel.** Open the Vercel address: the same torrents are listed, because it is the same client.
+5. **Vercel.** Open the Vercel address and enter the password. Share `My Series` there, open `/peer2/` in a
+   second tab and download one episode with the magnet link. Here both clients run at Vercel.
 
 Transfers on one computer take seconds. Set a download limit in Options > Preferences to see more. The
 20 GB demo needs about 42 GB of disk. To repeat it, remove the torrent with "Also delete the downloaded
@@ -123,7 +127,7 @@ same list spread over the clients themselves, and works without a tracker.
 
 ### Sharing a file
 
-1. `create-dialog.component.ts` sends `POST /api/v1/jobs`. Files picked with Upload are first sent in 16 MB
+1. `create-dialog.component.ts` sends `POST /api/v1/jobs`. Files picked with Upload are first sent in 4 MB
    slices (`api.service.ts` to `uploads.ts`).
 2. `JobRunner.run()` in `jobs.ts` goes through the files and calls `compressFile()` in `codec.ts`.
 3. `WorkerPool.ordered()` in `pool.ts` gives the chunks to the threads (`worker.ts`) and returns the results
@@ -148,8 +152,8 @@ same list spread over the clients themselves, and works without a tracker.
 ### Updating the screen
 
 The server sends its state every second over one open connection (`GET /api/v1/stream`, server-sent
-events). `store.service.ts` puts it into Angular signals, and only the changed parts are redrawn. The tabs
-load their own details through `poll.ts`.
+events). `store.service.ts` keeps it and informs the dialogs through an RxJS `Subject`. Each open tab loads
+its own details once a second with an RxJS timer (`tabs/polling-tab.ts`).
 
 ## Every file
 
@@ -164,6 +168,8 @@ load their own details through `poll.ts`.
 | `jobs.ts` | Create New Torrent: compress, hash, start seeding |
 | `uploads.ts` | Receives browser uploads, which can resume after an interruption |
 | `errors.ts` | Error type whose text may be shown to the user |
+| `disk.ts` | Free disk space, which Node.js 16 cannot tell by itself |
+| `gateway.ts`, `gateway-main.ts` | Only on Vercel: password, and forwarding to the two clients |
 | `api/server.ts` | REST API, live stream, access check |
 | `api/views.ts` | Turns internal objects into the JSON the interface needs |
 | `bencode/bencode.ts` | Bencode, the data format of torrents |
@@ -192,17 +198,19 @@ load their own details through `poll.ts`.
 | `tools/compress.ts` | Compression on the command line |
 | `tools/args.ts` | Sizes and progress line for the tools |
 
-`server/test` contains 18 tests. `units.test.ts` checks single parts, `swarm.test.ts` runs real transfers,
+`server/test` contains 20 tests. `units.test.ts` checks single parts, `swarm.test.ts` runs real transfers,
 including a peer that sends false data. Start them with `npm test`.
 
 ### Interface (`client/src/app`)
 
 | File | Purpose |
 |---|---|
+| `app.module.ts` | Lists all components, pipes and modules |
 | `app.component.*` | Window: menus, toolbar, sidebar, status bar, drag and drop |
 | `torrent-list.component.ts` | Main list and its right-click menu |
 | `details.component.ts` | Lower pane with the tabs |
 | `tabs/files-tab`, `info-tab`, `peers-tab`, `trackers-tab`, `pieces-tab`, `speed-tab`, `logger-tab` | One tab each |
+| `tabs/polling-tab.ts` | Base class of the tabs: reloads the data regularly |
 | `tabs/piece-data.ts` | Decodes the piece map sent by the server |
 | `dialogs/create-dialog` | Create New Torrent |
 | `dialogs/add-dialog` | File selection before a download |
@@ -212,22 +220,22 @@ including a peer that sends false data. Start them with `npm test`.
 | `dialogs/window` | Frame shared by all dialogs |
 | `api.service.ts` | All calls to the client, including uploads |
 | `store.service.ts` | Shared state: live data, selection, filter, open dialog |
-| `poll.ts` | Reloads a value every second |
 | `models.ts` | Types of the data |
 | `format.ts` | Sizes, speeds, times and status text |
 | `dropped-files.ts` | Reads dropped files and folders |
 | `icon.component.ts`, `resizable.directive.ts` | Icons, resizable columns |
-| `app.config.ts` | Angular start-up settings |
+| `../main.ts`, `../polyfills.ts`, `../browser.d.ts` | Start-up, zone.js, browser types unknown to TypeScript 4.1 |
 
 ### Other
 
 | File | Purpose |
 |---|---|
 | `scripts/start.mjs` | `npm start`: runs the tracker and the clients |
+| `Dockerfile`, `scripts/container.sh` | The container for Vercel and its start command |
 | `scripts/jenkins.mjs` | `npm run jenkins`: downloads and runs Jenkins |
 | `Jenkinsfile` | Steps of the pipeline |
 | `jenkins/casc.yaml`, `plugins.txt` | Jenkins settings, job and plugins |
-| `vercel.json` | How Vercel builds the interface |
+| `vercel.json` | Tells Vercel to build the `Dockerfile` |
 
 On disk, `data/<client>/` contains `shared` (compressed files being shared), `downloads`, `staging`
 (browser uploads in progress) and `state` (which pieces are complete).
@@ -236,25 +244,31 @@ On disk, `data/<client>/` contains `shared` (compressed files being shared), `do
 
     git push  ->  GitHub  ->  Jenkins: Install, Build, Test, Deploy, Check  ->  Vercel
 
-Jenkins runs on your own computer and asks GitHub every two minutes for a new commit on `main`. If a test
-fails, nothing is deployed and the live page stays as it was. Only the interface is deployed; the client
-on this computer is updated with `git pull`, `npm run setup` and `npm start`.
+Jenkins runs on your own computer, with Node.js 16, and asks GitHub every two minutes for a new commit on
+`main`. If a test fails, nothing is deployed and the hosted version stays as it was. Vercel builds the
+container from the `Dockerfile`, then the last step waits until the new version answers.
 
 To set it up (Windows):
 
 1. `npm install --global vercel@latest`, then `vercel login`.
-2. Fill in `WEB_ORIGIN` and the Jenkins and Vercel lines in `.env`.
-3. `npm run jenkins` and keep the window open. Open http://localhost:8090, user `admin`. The password is in
+2. Choose the password of the hosted version. The user name is `admin`. Without a password it stays closed.
+
+       vercel env add ACCESS_PASSWORD --environment production --project utorrent-clone
+
+3. Fill in the Jenkins and Vercel lines in `.env`.
+4. `npm run jenkins` and keep the window open. Open http://localhost:8090, user `admin`. The password is in
    `JENKINS_DIR\secrets\JENKINS_ADMIN_PASSWORD`.
 
 ## Security and limits
 
-- The client has no login, so its API is reachable only from the same computer. The page in `WEB_ORIGIN`
-  gets full control of it, including deleting files. Clear the setting before deleting the Vercel project.
+- A client has no login, so it answers only requests from the same computer. On Vercel the gateway adds the
+  password.
+- Angular 11 and Node.js 16 no longer receive security updates. `npm audit` therefore reports many findings,
+  mostly in the build tools, which are not part of the running application.
 - Jenkins runs the code of every commit on `main`, so only trusted people should be able to push there.
 - Everything listens on 127.0.0.1. To use two computers, set `BIND_ADDRESS=0.0.0.0` on both, put the
   address of the tracker's computer into `TRACKERS` and `DHT_BOOTSTRAP`, and open ports 6881, 6882, 6969
   and 6970 in the firewall.
 - Not implemented: uTP, encrypted connections, router port forwarding, local peer discovery, BitTorrent v2.
-- `npm audit` reports an advisory for the MongoDB driver (SRV addresses and OIDC login), which this project
-  does not use.
+- Limits of the free Vercel plan: 2 GB memory, and one connection lasts at most 5 minutes (the page reconnects
+  by itself). With several visitors Vercel may start a second container, which has its own data.

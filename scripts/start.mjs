@@ -3,6 +3,7 @@
 //   npm start -- 3        tracker + 3 clients
 import { fork } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const dist = fileURLToPath(new URL('../server/dist/src/', import.meta.url));
@@ -30,9 +31,27 @@ function stop(code = 0) {
   setInterval(() => { if (children.size === 0) process.exit(code); }, 100);
   setTimeout(() => { for (const c of children) c.kill(); process.exit(code); }, 15_000);
 }
+/** In the container the databases start at the same time as this program. */
+async function portOpen(port) {
+  for (let i = 0; i < 120; i++) {
+    const ok = await new Promise((done) => {
+      const s = connect(port, '127.0.0.1', () => { s.destroy(); done(true); });
+      s.on('error', () => done(false));
+    });
+    if (ok) return;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  console.error(`Nothing answers on port ${port}.`);
+  stop(1);
+}
+
 process.on('SIGINT', () => stop());
 process.on('SIGTERM', () => stop());
 
+if (process.env.GATEWAY === 'true') {
+  launch('gateway-main.js', { CLIENT_PORTS: Array.from({ length: count }, (_, i) => 3001 + i).join(',') });
+  await Promise.all([portOpen(Number(process.env.MYSQL_PORT)), portOpen(27017)]);
+}
 launch('tracker-main.js');
 for (let i = 1; i <= count; i++) {
   launch('main.js', { NODE_NAME: `peer${i}`, API_PORT: String(3000 + i), PEER_PORT: String(6880 + i) });

@@ -2,12 +2,9 @@
 //   npm run jenkins       Ctrl+C stops it
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseEnv } from 'node:util';
 
 const DOWNLOADS = {
   'jenkins.war': {
@@ -25,8 +22,9 @@ const DOWNLOADS = {
 };
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const env = { ...(existsSync(join(root, '.env')) ? parseEnv(readFileSync(join(root, '.env'), 'utf8')) : {}), ...process.env };
-for (const name of ['JENKINS_DIR', 'VERCEL_PROJECT', 'VERCEL_SCOPE', 'WEB_ORIGIN']) {
+const settings = existsSync(join(root, '.env')) ? readFileSync(join(root, '.env'), 'utf8').matchAll(/^([A-Z_]+)=(.*?)\r?$/gm) : [];
+const env = { ...Object.fromEntries([...settings].map(([, name, value]) => [name, value.trim()])), ...process.env };
+for (const name of ['JENKINS_DIR', 'VERCEL_PROJECT', 'VERCEL_SCOPE', 'WEB_URL']) {
   if (!env[name]) { console.error(`Set ${name} in .env first (see .env.example).`); process.exit(1); }
 }
 const dir = resolve(env.JENKINS_DIR);
@@ -37,10 +35,9 @@ for (const d of ['home', 'secrets', 'tmp']) mkdirSync(at(d), { recursive: true }
 for (const [name, { url, sha256 }] of Object.entries(DOWNLOADS)) {
   if (existsSync(at(name))) continue;
   console.log(`Downloading ${name}`);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${url}: ${res.status}`);
   const part = at(`${name}.part`), hash = createHash('sha256');
-  await pipeline(Readable.fromWeb(res.body), async function* (chunks) { for await (const c of chunks) { hash.update(c); yield c; } }, createWriteStream(part));
+  execFileSync(join(process.env.SystemRoot, 'System32', 'curl.exe'), ['-fL', '--progress-bar', '--retry', '5', '-o', part, url], { stdio: 'inherit' });
+  for await (const chunk of createReadStream(part)) hash.update(chunk);
   if (hash.digest('hex') !== sha256) { rmSync(part); throw new Error(`${name} does not match its checksum`); }
   renameSync(part, at(name));
 }
@@ -69,7 +66,8 @@ const child = spawn(java, [
     ...process.env,
     JENKINS_HOME: at('home'), JENKINS_PORT: port, SECRETS: at('secrets'), CASC_JENKINS_CONFIG: join(root, 'jenkins', 'casc.yaml'),
     REPO_URL: env.REPO_URL || execFileSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim(),
-    VERCEL_PROJECT: env.VERCEL_PROJECT, VERCEL_SCOPE: env.VERCEL_SCOPE, WEB_ORIGIN: env.WEB_ORIGIN,
+    VERCEL_PROJECT: env.VERCEL_PROJECT, VERCEL_SCOPE: env.VERCEL_SCOPE, WEB_URL: env.WEB_URL,
+    PATH: dirname(process.execPath) + delimiter + process.env.PATH, // builds use the Node.js that runs this script
     TMP: at('tmp'), TEMP: at('tmp'), npm_config_cache: at('npm-cache'),
   },
 });

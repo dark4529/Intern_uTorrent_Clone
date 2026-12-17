@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { createServer, request, Server } from 'node:http';
+import { AddressInfo } from 'node:net';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import express from 'express';
-import { trustedPagesOnly } from '../src/api/server.js';
+import { sameMachineOnly } from '../src/api/server.js';
+import { createGateway } from '../src/gateway.js';
 import { decode, encode, rawValue } from '../src/bencode/bencode.js';
 import { compressFile, decompressFile } from '../src/compression/codec.js';
 import { CHUNK } from '../src/compression/format.js';
@@ -144,25 +147,47 @@ test('chunked compression: round trip, readable by standard gzip, detects damage
   assert.equal((await readFile(out)).length, 0);
 });
 
-test('the API answers only local pages and the configured web address', async () => {
-  const app = express().use(trustedPagesOnly(['https://ui.example'])).get('/', (_req, res) => { res.send('ok'); });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise((r) => server.once('listening', r));
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
-  const ask = (origin?: string, method = 'GET') => fetch(url, { method, headers: origin ? { Origin: origin } : {} });
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  return (server.address() as AddressInfo).port;
+}
+
+function ask(port: number, path: string, headers: Record<string, string> = {}, method = 'GET'): Promise<{ status: number; body: string; location?: string }> {
+  return new Promise((ok, fail) => {
+    const req = request({ host: '127.0.0.1', port, path, method, headers, agent: false }, (res) => {
+      let body = '';
+      res.on('data', (c: Buffer) => { body += c.toString(); }).on('end', () => ok({ status: res.statusCode!, body, location: res.headers.location }));
+    });
+    req.on('error', fail).end();
+  });
+}
+
+test('the API answers only pages from this computer', async () => {
+  const server = createServer(express().use(sameMachineOnly).get('/', (_req, res) => { res.send('ok'); }));
+  const port = await listen(server);
   try {
-    assert.equal((await ask()).status, 200);
-    assert.equal((await ask('http://localhost:4200')).status, 200);
-    const hosted = await ask('https://ui.example');
-    assert.equal(hosted.status, 200);
-    assert.equal(hosted.headers.get('access-control-allow-origin'), 'https://ui.example');
-    assert.equal((await ask('https://ui.example', 'OPTIONS')).status, 204);
-    for (const bad of ['https://other.example', 'https://ui.example.evil.test', 'http://ui.example', 'null']) {
-      for (const method of ['GET', 'OPTIONS']) {
-        const r = await ask(bad, method);
-        assert.equal(r.status, 403, bad);
-        assert.equal(r.headers.get('access-control-allow-origin'), null);
-      }
-    }
-  } finally { server.close(); server.closeAllConnections(); }
+    assert.equal((await ask(port, '/')).status, 200);
+    assert.equal((await ask(port, '/', { Origin: 'http://localhost:4200' })).status, 200);
+    for (const bad of ['https://other.example', 'http://localhost.evil.test', 'null']) assert.equal((await ask(port, '/', { Origin: bad })).status, 403, bad);
+    assert.equal((await ask(port, '/', { Host: 'evil.test' })).status, 403, 'DNS rebinding');
+  } finally { server.close(); }
+});
+
+test('gateway: password, other web sites, routing to each client', async () => {
+  const clients = [1, 2].map((n) => createServer((req, res) => { res.end(`${n} ${req.method} ${req.url} ${req.headers.host} ${req.headers.authorization ?? '-'}`); }));
+  const ports = [await listen(clients[0]), await listen(clients[1])];
+  const gateway = createGateway({ user: 'admin', password: 'secret', clients: ports }), closed = createGateway({ user: 'admin', password: '', clients: ports });
+  const port = await listen(gateway), closedPort = await listen(closed);
+  const auth = { Authorization: `Basic ${Buffer.from('admin:secret').toString('base64')}` };
+  try {
+    assert.equal((await ask(port, '/')).status, 401);
+    assert.equal((await ask(port, '/', { Authorization: `Basic ${Buffer.from('admin:wrong').toString('base64')}` })).status, 401);
+    assert.equal((await ask(closedPort, '/', { Authorization: `Basic ${Buffer.from('admin:').toString('base64')}` })).status, 503, 'no password set: closed, not open');
+    assert.equal((await ask(port, '/api?x=1', auth)).body, `1 GET /api?x=1 localhost:${ports[0]} -`);
+    assert.equal((await ask(port, '/peer2/api', auth)).body, `2 GET /api localhost:${ports[1]} -`);
+    assert.deepEqual([(await ask(port, '/peer2?a=b', auth)).location, (await ask(port, '/peer3/', auth)).status], ['/peer2/?a=b', 404]);
+    assert.equal((await ask(port, '/', { ...auth, Host: 'ui.example', Origin: 'https://ui.example' }, 'POST')).status, 200);
+    assert.equal((await ask(port, '/', { ...auth, Host: 'ui.example', Origin: 'https://evil.example' }, 'POST')).status, 403);
+    assert.equal((await ask(port, '/health')).status, 200);
+  } finally { for (const s of [gateway, closed, ...clients]) s.close(); }
 });

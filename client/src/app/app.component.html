@@ -5,76 +5,70 @@
 </nav>
 
 <div class="toolbar" role="toolbar">
-  <button title="Add Torrent" aria-label="Add Torrent" (click)="openFile()"><app-icon name="add"/></button>
-  <button title="Add Torrent from URL" aria-label="Add Torrent from URL" (click)="store.dialog.set({ kind: 'add-url' })"><app-icon name="link"/></button>
-  <button title="Create New Torrent" aria-label="Create New Torrent" (click)="store.dialog.set({ kind: 'create' })"><app-icon name="create"/></button>
+  <button title="Add Torrent" aria-label="Add Torrent" (click)="openFile()"><app-icon name="add"></app-icon></button>
+  <button title="Add Torrent from URL" aria-label="Add Torrent from URL" (click)="store.dialog = { kind: 'add-url' }"><app-icon name="link"></app-icon></button>
+  <button title="Create New Torrent" aria-label="Create New Torrent" (click)="store.dialog = { kind: 'create' }"><app-icon name="create"></app-icon></button>
   <hr>
-  <button title="Remove" aria-label="Remove" [disabled]="!store.selected().length" (click)="remove()"><app-icon name="remove"/></button>
+  <button title="Remove" aria-label="Remove" [disabled]="!store.selected.length" (click)="remove()"><app-icon name="remove"></app-icon></button>
   <hr>
-  <button title="Start" aria-label="Start" class="go" [disabled]="!store.selected().length" (click)="store.act('start')"><app-icon name="start" [solid]="true"/></button>
-  <button title="Pause" aria-label="Pause" [disabled]="!store.selected().length" (click)="store.act('pause')"><app-icon name="pause"/></button>
-  <button title="Stop" aria-label="Stop" [disabled]="!store.selected().length" (click)="store.act('stop')"><app-icon name="stop" [solid]="true"/></button>
+  <button title="Start" aria-label="Start" class="go" [disabled]="!store.selected.length" (click)="store.act('start')"><app-icon name="start" [solid]="true"></app-icon></button>
+  <button title="Pause" aria-label="Pause" [disabled]="!store.selected.length" (click)="store.act('pause')"><app-icon name="pause"></app-icon></button>
+  <button title="Stop" aria-label="Stop" [disabled]="!store.selected.length" (click)="store.act('stop')"><app-icon name="stop" [solid]="true"></app-icon></button>
   <hr>
-  <button title="Preferences" aria-label="Preferences" (click)="store.dialog.set({ kind: 'preferences' })"><app-icon name="settings"/></button>
-  <label class="search"><app-icon name="search"/><input type="text" placeholder="Filter by name" aria-label="Filter by name" [value]="store.search()" (input)="store.search.set($any($event.target).value)"></label>
+  <button title="Preferences" aria-label="Preferences" (click)="store.dialog = { kind: 'preferences' }"><app-icon name="settings"></app-icon></button>
+  <label class="search"><app-icon name="search"></app-icon><input type="text" placeholder="Filter by name" aria-label="Filter by name" [(ngModel)]="store.search"></label>
 </div>
 <input #picker type="file" accept=".torrent" hidden (change)="picked($event)">
 
 <main>
-  <aside [style.width.px]="sidebarWidth()">
-    @for (f of filters; track f.id; let first = $first) {
-      <button [class.child]="!first" [class.selected]="store.filter() === f.id" (click)="store.filter.set(f.id)">
-        <app-icon [name]="f.icon" [style.color]="f.color"/>{{ f.title }} ({{ counts()[f.id] }})
-      </button>
-    }
-    @if (store.labels().length) {
+  <aside [style.width.px]="sidebarWidth">
+    <button *ngFor="let f of filters; let first = first" [class.child]="!first" [class.selected]="store.filter === f.id" (click)="store.filter = f.id">
+      <app-icon [name]="f.icon" [style.color]="f.color"></app-icon>{{ f.title }} ({{ count(f.id) }})
+    </button>
+    <ng-container *ngIf="store.labels.length">
       <p>Labels</p>
-      @for (l of store.labels(); track l) {
-        <button class="child" [class.selected]="store.filter() === 'label:' + l" (click)="store.filter.set($any('label:' + l))"><app-icon name="label"/>{{ l }} ({{ labelCount(l) }})</button>
-      }
-    }
+      <button *ngFor="let l of store.labels" class="child" [class.selected]="store.filter === 'label:' + l" (click)="store.filter = 'label:' + l"><app-icon name="label"></app-icon>{{ l }} ({{ labelCount(l) }})</button>
+    </ng-container>
   </aside>
   <div class="split v" (pointerdown)="drag($event, 'sidebar')"></div>
   <section>
-    <app-torrent-list/>
+    <app-torrent-list></app-torrent-list>
     <div class="split h" (pointerdown)="drag($event, 'details')"></div>
-    <app-details [style.height.px]="detailsHeight()"/>
+    <app-details [style.height.px]="detailsHeight"></app-details>
   </section>
 </main>
 
 <footer>
-  @if (store.stats(); as s) {
-    @if (store.connected()) { <span class="node">{{ store.node() }}</span> } @else { <span class="node error">Not connected to the client</span> }
-    @if (runningJob(); as j) {
-      <button class="job" (click)="store.dialog.set({ kind: 'create' })">{{ j.stage === 'hashing' ? 'Hashing' : 'Compressing' }} {{ j.name }}: {{ (j.done / j.total * 100).toFixed(1) }}%</button>
-    }
+  <ng-container *ngIf="store.stats as s; else connecting">
+    <span class="node" [class.error]="!store.connected">{{ store.connected ? store.node : 'Not connected to the client' }}</span>
+    <button *ngIf="runningJob as j" class="job" (click)="store.dialog = { kind: 'create' }">{{ j.stage === 'hashing' ? 'Hashing' : 'Compressing' }} {{ j.name }}: {{ (j.done / j.total * 100).toFixed(1) }}%</button>
     <span class="gap"></span>
     <span>DHT: {{ s.dht_nodes }} {{ s.dht_nodes === 1 ? 'node' : 'nodes' }}</span>
     <span>Disk: {{ s.disk_free | bytes }} free</span>
     <span>D: {{ s.dl_speed_bps | speed: false }}  T: {{ s.downloaded | bytes }}</span>
     <span>U: {{ s.ul_speed_bps | speed: false }}  T: {{ s.uploaded | bytes }}</span>
-  } @else { <span class="node">Connecting...</span> }
+  </ng-container>
+  <ng-template #connecting><span class="node">Connecting...</span></ng-template>
 </footer>
 
-@switch (store.dialog()?.kind) {
-  @case ('add-url') { <app-add-url-dialog [initial]="initialMagnet"/> }
-  @case ('add') { <app-add-dialog/> }
-  @case ('create') { <app-create-dialog/> }
-  @case ('remove') { <app-remove-dialog/> }
-  @case ('limits') { <app-limits-dialog/> }
-  @case ('label') { <app-label-dialog/> }
-  @case ('preferences') { <app-preferences-dialog/> }
-  @case ('about') { <app-about-dialog/> }
-}
-@if (store.notice()) { <app-message-dialog/> }
+<ng-container [ngSwitch]="store.dialog?.kind">
+  <app-add-url-dialog *ngSwitchCase="'add-url'" [initial]="initialMagnet"></app-add-url-dialog>
+  <app-add-dialog *ngSwitchCase="'add'"></app-add-dialog>
+  <app-create-dialog *ngSwitchCase="'create'"></app-create-dialog>
+  <app-remove-dialog *ngSwitchCase="'remove'"></app-remove-dialog>
+  <app-limits-dialog *ngSwitchCase="'limits'"></app-limits-dialog>
+  <app-label-dialog *ngSwitchCase="'label'"></app-label-dialog>
+  <app-preferences-dialog *ngSwitchCase="'preferences'"></app-preferences-dialog>
+  <app-about-dialog *ngSwitchCase="'about'"></app-about-dialog>
+</ng-container>
+<app-message-dialog *ngIf="store.notice"></app-message-dialog>
 
-@if (store.menu(); as m) {
-  <div class="menu-back" (mousedown)="store.menu.set(undefined)" (contextmenu)="$event.preventDefault(); store.menu.set(undefined)"></div>
+<ng-container *ngIf="store.menu as m">
+  <div class="menu-back" (mousedown)="store.menu = undefined" (contextmenu)="$event.preventDefault(); store.menu = undefined"></div>
   <div class="menu" role="menu" [style.left.px]="menuLeft(m.x)" [style.top.px]="menuTop(m.y, m.items)">
-    @for (i of m.items; track $index) {
-      @if (i) {
-        <button role="menuitem" [disabled]="i.disabled" [class.bold]="i.bold" (click)="store.menu.set(undefined); i.action?.()"><b>{{ i.checked ? '✓' : '' }}</b>{{ i.label }}</button>
-      } @else { <hr> }
-    }
+    <ng-container *ngFor="let i of m.items">
+      <button *ngIf="i; else separator" role="menuitem" [disabled]="i.disabled" [class.bold]="i.bold" (click)="choose(i)"><b>{{ i.checked ? '✓' : '' }}</b>{{ i.label }}</button>
+      <ng-template #separator><hr></ng-template>
+    </ng-container>
   </div>
-}
+</ng-container>

@@ -1,16 +1,15 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, viewChild } from '@angular/core';
+import { Component, ElementRef, ViewChild } from '@angular/core';
 import { ApiService } from '../api.service';
-import { BytesPipe, DurationPipe, SpeedPipe, formatBytes } from '../format';
-import { poll } from '../poll';
+import { formatBytes } from '../format';
+import { PieceMap, Torrent, TorrentDetails } from '../models';
 import { StoreService } from '../store.service';
 import { decodePieces } from './piece-data';
+import { PollingTab } from './polling-tab';
 
 @Component({
   selector: 'app-info-tab',
-  imports: [BytesPipe, SpeedPipe, DurationPipe],
-  changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    @if (torrent(); as t) {
+    <ng-container *ngIf="torrent as t">
       <div class="strips">
         <span>Downloaded:</span><canvas #have width="1000" height="1"></canvas><span class="num">{{ (t.progress * 100).toFixed(1) }} %</span>
         <span>Availability:</span><canvas #avail width="1000" height="1"></canvas><span class="num">{{ t.swarm_availability.toFixed(3) }}</span>
@@ -26,16 +25,16 @@ import { decodePieces } from './piece-data';
         <dt>Seeds:</dt><dd>{{ t.seeds_connected }} connected ({{ t.seeds_swarm }} in swarm)</dd>
         <dt>Peers:</dt><dd>{{ t.peers_connected }} connected ({{ t.peers_swarm }} in swarm)</dd>
         <dt>Share Ratio:</dt><dd>{{ t.ratio.toFixed(3) }}</dd>
-        @if (details(); as d) {
+        <ng-container *ngIf="data?.details as d">
           <dt>Wasted:</dt><dd>{{ d.wasted | bytes }} ({{ d.hash_failures }} hash failures)</dd>
           <dt>Piece Selection:</dt><dd>{{ d.selection_strategy }}{{ d.endgame ? ' (endgame)' : '' }}</dd>
-        }
+        </ng-container>
       </dl>
-      @if (details(); as d) {
+      <ng-container *ngIf="data?.details as d">
         <h4>General</h4>
         <dl class="wide">
           <dt>Save As:</dt><dd>{{ d.save_path }}</dd>
-          <dt>Total Size:</dt><dd>{{ d.total_size | bytes }}{{ compression() }}</dd>
+          <dt>Total Size:</dt><dd>{{ d.total_size | bytes }}{{ compression(d) }}</dd>
           <dt>Pieces:</dt><dd>{{ d.piece_count }} x {{ d.piece_length | bytes }} (have {{ d.pieces_have }})</dd>
           <dt>Created On:</dt><dd>{{ date(d.creation_date) }}{{ d.created_by ? ' by ' + d.created_by : '' }}</dd>
           <dt>Completed On:</dt><dd>{{ date(d.completed_at) }}</dd>
@@ -43,9 +42,9 @@ import { decodePieces } from './piece-data';
           <dt>Hash:</dt><dd>{{ d.info_hash.toUpperCase() }}</dd>
           <dt>Magnet URI:</dt><dd>{{ d.magnet }}</dd>
         </dl>
-      }
-    }`,
-  styles: `
+      </ng-container>
+    </ng-container>`,
+  styles: [`
     :host { display: block; padding: 8px 10px; }
     .strips { display: grid; grid-template-columns: 76px 1fr 46px; gap: 4px 8px; align-items: center; }
     .strips .num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -55,33 +54,34 @@ import { decodePieces } from './piece-data';
     dl.wide { grid-template-columns: 104px minmax(0, 1fr); }
     dt { color: var(--text-soft); }
     dd { margin: 0; user-select: text; overflow-wrap: anywhere; }
-  `,
+  `],
 })
-export class InfoTabComponent {
-  readonly hash = input.required<string>();
-  private readonly api = inject(ApiService);
-  private readonly store = inject(StoreService);
-  readonly details = poll(() => this.hash(), (h) => this.api.details(h));
-  private readonly map = poll(() => this.hash(), (h) => this.api.pieces(h));
-  readonly torrent = computed(() => this.store.torrents().find((t) => t.info_hash === this.hash()));
-  readonly compression = computed(() => {
-    const d = this.details();
-    return d?.original_size ? `, unpacks to ${formatBytes(d.original_size)} (${(d.original_size / Math.max(1, d.size)).toFixed(1)}:1)` : '';
-  });
-  private readonly haveCanvas = viewChild<ElementRef<HTMLCanvasElement>>('have');
-  private readonly availCanvas = viewChild<ElementRef<HTMLCanvasElement>>('avail');
+export class InfoTabComponent extends PollingTab<{ details: TorrentDetails; map: PieceMap }> {
+  @ViewChild('have') private readonly haveCanvas?: ElementRef<HTMLCanvasElement>;
+  @ViewChild('avail') private readonly availCanvas?: ElementRef<HTMLCanvasElement>;
 
-  constructor() {
-    effect(() => {
-      const map = this.map(), a = this.haveCanvas()?.nativeElement, b = this.availCanvas()?.nativeElement;
-      if (!a || !b) return;
-      const pieces = map ? decodePieces(map) : [];
-      const top = Math.max(1, ...pieces.map((p) => p.availability));
-      paint(a, pieces.map((p) => (p.have ? 1 : 0)), [63, 143, 31]);
-      paint(b, pieces.map((p) => p.availability / top), [31, 111, 196]);
-    });
+  constructor(private readonly api: ApiService, private readonly store: StoreService) { super(); }
+
+  get torrent(): Torrent | undefined { return this.store.torrents.find((t) => t.info_hash === this.hash); }
+  protected async load(): Promise<{ details: TorrentDetails; map: PieceMap }> {
+    const [details, map] = await Promise.all([this.api.details(this.hash), this.api.pieces(this.hash)]);
+    return { details, map };
+  }
+  protected reset(): void { this.draw(); }
+  protected received(): void { this.draw(); }
+
+  compression(d: TorrentDetails): string {
+    return d.original_size ? `, unpacks to ${formatBytes(d.original_size)} (${(d.original_size / Math.max(1, d.size)).toFixed(1)}:1)` : '';
   }
   date(s: string | null): string { return s ? new Date(s).toLocaleString() : ''; }
+
+  private draw(): void {
+    if (!this.haveCanvas || !this.availCanvas) return;
+    const pieces = this.data ? decodePieces(this.data.map) : [];
+    const top = pieces.reduce((n, p) => Math.max(n, p.availability), 1);
+    paint(this.haveCanvas.nativeElement, pieces.map((p) => (p.have ? 1 : 0)), [63, 143, 31]);
+    paint(this.availCanvas.nativeElement, pieces.map((p) => p.availability / top), [31, 111, 196]);
+  }
 }
 
 /** Draws one value per piece, averaged where there are more pieces than pixels. */

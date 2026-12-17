@@ -1,26 +1,20 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { Injectable, inject } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { Injectable } from '@angular/core';
 import { FolderListing, Job, JobRequest, LogLine, Peer, PieceMap, Settings, SpeedSample, TorrentDetails, TorrentFile, Trackers } from './models';
 
-/**
- * The page served by a client (or by ng serve) uses that client. The copy on Vercel has no client
- * behind it, so it connects to the one on the visitor's own computer. ?client=3002 selects another port.
- */
-export const HOSTED = !['localhost', '127.0.0.1'].includes(location.hostname);
-export const CLIENT_URL = `http://localhost:${/^\d{1,5}$/.exec(new URLSearchParams(location.search).get('client') ?? '')?.[0] ?? '3001'}`;
-export const BASE = `${HOSTED ? CLIENT_URL : ''}/api/v1`;
-const SLICE = 16 * 1024 * 1024;
+/** Relative to the page, so it also works below /peer2/ in the hosted version. */
+export const BASE = 'api/v1';
+const SLICE = 4 * 1024 * 1024; // Vercel accepts at most 4.5 MB per request
 
 export interface AddRequest { uri?: string; torrent?: string; save_path?: string; hold: boolean; sequential: boolean }
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
-  private readonly http = inject(HttpClient);
+  constructor(private readonly http: HttpClient) {}
 
   private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
     try {
-      return await firstValueFrom(this.http.request<T>(method, BASE + path, { body }));
+      return await this.http.request<T>(method, BASE + path, { body }).toPromise();
     } catch (e) {
       const r = e as HttpErrorResponse;
       throw Object.assign(new Error(r.error?.error ?? 'The client is not responding'), { status: r.status, body: r.error });
@@ -48,17 +42,17 @@ export class ApiService {
   folder(path: string) { return this.call<FolderListing>('GET', `/fs?path=${encodeURIComponent(path)}`); }
 
   /**
-   * Sends files in 16 MB slices. A slice that fails is retried from the offset the server
+   * Sends files in 4 MB slices. A slice that fails is retried from the offset the server
    * reports, so a 20 GB upload survives a short interruption.
    */
   async upload(name: string, files: { path: string; file: File }[], signal: AbortSignal, onProgress: (sent: number) => void): Promise<string> {
     const { id } = await this.call<{ id: string }>('POST', '/uploads', { name, files: files.map((f) => ({ path: f.path, size: f.file.size })) });
     let before = 0;
     try {
-      for (const [index, { file }] of files.entries()) {
+      for (const [index, { file }] of Array.from(files.entries())) {
         let offset = 0, failures = 0;
         while (offset < file.size) {
-          signal.throwIfAborted();
+          if (signal.aborted) throw new Error('cancelled');
           try {
             const res = await fetch(`${BASE}/uploads/${id}/files/${index}?offset=${offset}`, { method: 'PUT', body: file.slice(offset, offset + SLICE), signal });
             const body = await res.json();

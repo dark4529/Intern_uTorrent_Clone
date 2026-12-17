@@ -1,5 +1,6 @@
-import { mkdir, open, rename, rm, stat, statfs } from 'node:fs/promises';
+import { mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { freeSpace } from '../disk.js';
 import { CHUNK, readMembers } from './format.js';
 import type { WorkerPool } from './pool.js';
 
@@ -7,8 +8,7 @@ export interface Progress { (bytesIn: number, bytesOut: number): void }
 export interface CodecOptions { level?: number; signal?: AbortSignal; onProgress?: Progress }
 
 export async function ensureSpace(path: string, needed: number): Promise<void> {
-  const fs = await statfs(path);
-  const free = fs.bavail * fs.bsize;
+  const free = await freeSpace(path);
   if (free < needed) throw new Error(`not enough disk space: ${(needed / 1e9).toFixed(1)} GB needed, ${(free / 1e9).toFixed(1)} GB free`);
 }
 

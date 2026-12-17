@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Input } from '@angular/core';
 
 /** 16 px line icons drawn for this project. */
 const ICONS: Record<string, string> = {
@@ -28,11 +28,11 @@ const ICONS: Record<string, string> = {
 @Component({
   selector: 'app-icon',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  template: `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path [attr.d]="path()" [attr.fill]="solid() ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`,
-  styles: `:host { display: inline-flex; flex: none; width: 16px; height: 16px; }`,
+  template: `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path [attr.d]="path" [attr.fill]="solid ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`,
+  styles: [`:host { display: inline-flex; flex: none; width: 16px; height: 16px; }`],
 })
 export class IconComponent {
-  readonly name = input.required<string>();
-  readonly solid = input(false);
-  path(): string { return ICONS[this.name()] ?? ''; }
+  @Input() name = '';
+  @Input() solid = false;
+  get path(): string { return ICONS[this.name] ?? ''; }
 }

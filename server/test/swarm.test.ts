@@ -4,7 +4,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import { AddressInfo, createServer, Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { WorkerPool } from '../src/compression/pool.js';
 import { Dht } from '../src/discovery/dht.js';
 import { announce } from '../src/discovery/tracker-client.js';
@@ -18,11 +18,6 @@ import type { SwarmStore } from '../src/tracker/swarm-store.js';
 const pool = new WorkerPool(4);
 const root = await mkdtemp(join(tmpdir(), 'kebs-swarm-'));
 const nodes: Node[] = [];
-after(async () => {
-  for (const n of nodes) await n.close();
-  await pool.close();
-  await rm(root, { recursive: true, force: true });
-});
 
 /** A client without databases or web interface. */
 class Node {
@@ -48,7 +43,7 @@ class Node {
     this.ctx = {
       peerId: Buffer.concat([Buffer.from('-KB1000-'), randomBytes(12)]), listenPort: this.port, dht: this.dht, pool, up: this.up, down: this.down,
       maxPeers: 50, uploadSlots: 4, stateDir: join(root, this.name, 'state'),
-      isBanned: (h, p) => this.banned.has(`${h}:${p}`), ban: (h, p) => { this.banned.add(`${h}:${p}`); },
+      localOnly: false, isBanned: (h, p) => this.banned.has(`${h}:${p}`), ban: (h, p) => { this.banned.add(`${h}:${p}`); },
     };
     this.timers = [setInterval(() => this.torrents.forEach((t) => t.tick()), 100), setInterval(() => this.torrents.forEach((t) => t.pump()), 50)];
     return this;
@@ -228,4 +223,11 @@ test('DHT: peers find each other without any tracker', async () => {
     const t = await leecher.add({ infoHash: meta.infoHash });
     await until('trackerless download', () => t.complete);
   } finally { mesh.forEach((d) => d.close()); bootstrap.close(); }
+});
+
+// Last, because the test runner of Node.js 16 calls after() only once nothing is open any more.
+test('clients and worker threads can be closed', async () => {
+  for (const n of nodes) await n.close();
+  await pool.close();
+  await rm(root, { recursive: true, force: true });
 });

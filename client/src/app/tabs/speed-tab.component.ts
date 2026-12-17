@@ -1,35 +1,33 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChild } from '@angular/core';
+import { Component, ElementRef, ViewChild } from '@angular/core';
 import { ApiService } from '../api.service';
-import { SpeedPipe, formatBytes } from '../format';
+import { formatBytes } from '../format';
 import { SpeedSample } from '../models';
-import { poll } from '../poll';
+import { PollingTab } from './polling-tab';
 
 const W = 1000, H = 200, WINDOW = 10 * 60_000;
 
 @Component({
   selector: 'app-speed-tab',
-  imports: [SpeedPipe],
-  changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="legend"><span><i class="down"></i>Download</span><span><i class="up"></i>Upload</span><span class="soft">Last 10 minutes</span></div>
     <div class="plot">
-      <div class="axis">@for (t of ticks(); track $index) { <span [style.bottom.%]="t.at * 100">{{ t.label }}</span> }</div>
-      <div #area class="area" (pointermove)="hover($event)" (pointerleave)="cursor.set(undefined)">
+      <div class="axis"><span *ngFor="let t of ticks" [style.bottom.%]="t.at * 100">{{ t.label }}</span></div>
+      <div #area class="area" (pointermove)="hover($event)" (pointerleave)="cursor = undefined">
         <svg [attr.viewBox]="'0 0 ${W} ${H}'" preserveAspectRatio="none">
-          @for (t of ticks(); track $index) { <line x1="0" x2="${W}" [attr.y1]="${H} * (1 - t.at)" [attr.y2]="${H} * (1 - t.at)" class="rule"/> }
-          <polyline class="up" [attr.points]="line('up')"/>
-          <polyline class="down" [attr.points]="line('down')"/>
+          <line *ngFor="let t of ticks" x1="0" x2="${W}" [attr.y1]="${H} * (1 - t.at)" [attr.y2]="${H} * (1 - t.at)" class="rule"/>
+          <polyline class="up" [attr.points]="lines.up"/>
+          <polyline class="down" [attr.points]="lines.down"/>
         </svg>
-        @if (cursor(); as c) {
+        <ng-container *ngIf="cursor as c">
           <div class="cross" [style.left.%]="c.x * 100"></div>
           <div class="tip" [style.left.%]="c.x * 100" [class.left]="c.x > 0.75">
             {{ time(c.sample.at) }}<br><i class="down"></i>{{ c.sample.down | speed: false }}<br><i class="up"></i>{{ c.sample.up | speed: false }}
           </div>
-        }
+        </ng-container>
       </div>
       <div class="times"><span>-10 min</span><span>-5 min</span><span>now</span></div>
     </div>`,
-  styles: `
+  styles: [`
     :host { display: flex; flex-direction: column; height: 100%; padding: 8px 12px; }
     .legend { display: flex; gap: 16px; margin-bottom: 8px; }
     .legend span { display: flex; align-items: center; }
@@ -47,33 +45,36 @@ const W = 1000, H = 200, WINDOW = 10 * 60_000;
     .cross { position: absolute; top: 0; bottom: 0; width: 1px; background: #8a8a8a; }
     .tip { position: absolute; top: 4px; margin-left: 8px; padding: 3px 8px; background: #fffff0; border: 1px solid #8a8a8a; white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; }
     .tip.left { transform: translateX(-100%); margin-left: -8px; }
-  `,
+  `],
 })
-export class SpeedTabComponent {
-  private readonly api = inject(ApiService);
-  private readonly area = viewChild.required<ElementRef<HTMLElement>>('area');
-  readonly samples = poll(() => 'all', () => this.api.speed(), 5000);
-  readonly cursor = signal<{ x: number; sample: SpeedSample } | undefined>(undefined);
-  /** Time at the right edge; moves only when new samples arrive. */
-  private readonly end = computed(() => { this.samples(); return Date.now(); });
+export class SpeedTabComponent extends PollingTab<SpeedSample[]> {
+  @ViewChild('area', { static: true }) private readonly area!: ElementRef<HTMLElement>;
+  protected interval = 5000;
+  ticks: { at: number; label: string }[] = [];
+  lines = { down: '', up: '' };
+  cursor?: { x: number; sample: SpeedSample };
+  private points: { x: number; sample: SpeedSample }[] = [];
 
-  private readonly top = computed(() => {
-    const max = Math.max(100 * 1024, ...(this.samples() ?? []).filter((s) => this.x(s) >= 0).flatMap((s) => [s.down, s.up]));
+  constructor(private readonly api: ApiService) { super(); }
+  protected load(): Promise<SpeedSample[]> { return this.api.speed(); }
+  protected reset(): void { this.received([]); }
+
+  protected received(samples: SpeedSample[]): void {
+    const now = Date.now();
+    this.points = samples.map((sample) => ({ x: 1 - (now - Date.parse(sample.at)) / WINDOW, sample })).filter((p) => p.x >= 0);
+    const max = this.points.reduce((n, { sample: s }) => Math.max(n, s.down, s.up), 100 * 1024);
     const unit = 1024 ** Math.floor(Math.log(max) / Math.log(1024));
     const step = [1, 2, 4, 8, 20, 40, 80, 200, 400, 800, 1024].find((s) => s * unit * 4 >= max * 1.02) ?? 1024;
-    return step * unit * 4;
-  });
-  readonly ticks = computed(() => [0, 0.25, 0.5, 0.75, 1].map((at) => ({ at, label: at === 0 ? '0' : `${formatBytes(this.top() * at)}/s` })));
-
-  private x(s: SpeedSample): number { return 1 - (this.end() - Date.parse(s.at)) / WINDOW; }
-  line(k: 'down' | 'up'): string {
-    return (this.samples() ?? []).filter((s) => this.x(s) >= 0).map((s) => `${(this.x(s) * W).toFixed(1)},${(H * (1 - s[k] / this.top())).toFixed(1)}`).join(' ');
+    const top = step * unit * 4;
+    this.ticks = [0, 0.25, 0.5, 0.75, 1].map((at) => ({ at, label: at === 0 ? '0' : `${formatBytes(top * at)}/s` }));
+    const line = (k: 'down' | 'up'): string => this.points.map((p) => `${(p.x * W).toFixed(1)},${(H * (1 - p.sample[k] / top)).toFixed(1)}`).join(' ');
+    this.lines = { down: line('down'), up: line('up') };
   }
+
   hover(e: PointerEvent): void {
-    const box = this.area().nativeElement.getBoundingClientRect();
+    const box = this.area.nativeElement.getBoundingClientRect();
     const at = (e.clientX - box.left) / box.width;
-    const near = (this.samples() ?? []).filter((s) => this.x(s) >= 0).sort((a, b) => Math.abs(this.x(a) - at) - Math.abs(this.x(b) - at))[0];
-    this.cursor.set(near && { x: this.x(near), sample: near });
+    this.cursor = [...this.points].sort((a, b) => Math.abs(a.x - at) - Math.abs(b.x - at))[0];
   }
   time(s: string): string { return new Date(s).toLocaleTimeString(); }
 }

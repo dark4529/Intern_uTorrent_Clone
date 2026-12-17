@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readSync, writeSync } from 'node:fs';
 import { parentPort } from 'node:worker_threads';
-import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
-import { encodeHeader, HEADER, TRAILER } from './format.js';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { encodeHeader, HEADER } from './format.js';
+
+const PLAIN_HEADER = 10;
 
 export interface Segment { path: string; offset: number; length: number }
 export type Task =
@@ -33,24 +35,19 @@ function run(task: Task): Buffer | undefined {
   switch (task.kind) {
     case 'deflate': {
       const input = readExact([task.source]);
-      const body = deflateRawSync(input, { level: task.level });
-      const trailer = Buffer.alloc(TRAILER);
-      trailer.writeUInt32LE(crc32(input), 0);
-      trailer.writeUInt32LE(input.length, 4);
-      const total = HEADER + body.length + TRAILER;
+      // zlib writes a plain 10-byte header; ours replaces it. Data, CRC and length stay as they are.
+      const member = gzipSync(input, { level: task.level }).subarray(PLAIN_HEADER);
+      const total = HEADER + member.length;
       const out = Buffer.allocUnsafeSlow(total);
       encodeHeader(total, input.length).copy(out, 0);
-      body.copy(out, HEADER);
-      trailer.copy(out, HEADER + body.length);
+      member.copy(out, HEADER);
       return out;
     }
     case 'inflate': {
       const member = readExact([task.source]);
-      const body = member.subarray(HEADER, member.length - TRAILER);
-      const out = inflateRawSync(body, { maxOutputLength: Math.max(1, task.original) });
-      if (out.length !== task.original || crc32(out) !== member.readUInt32LE(member.length - TRAILER)) {
-        throw new Error('compressed chunk failed its CRC check');
-      }
+      let out: Buffer;
+      try { out = gunzipSync(member, { maxOutputLength: Math.max(1, task.original) }); } catch { throw new Error('compressed chunk failed its CRC check'); }
+      if (out.length !== task.original) throw new Error('compressed chunk has the wrong size');
       const fd = openSync(task.target, 'r+');
       try {
         let done = 0;
