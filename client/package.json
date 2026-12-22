@@ -5,6 +5,7 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
+    "start:peer2": "ng serve --proxy-config proxy-peer2.json --port 4201",
     "build": "ng build --prod",
     "watch": "ng build --watch"
   },
