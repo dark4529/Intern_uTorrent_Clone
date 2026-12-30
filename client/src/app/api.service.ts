@@ -2,9 +2,8 @@ import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { FolderListing, Job, JobRequest, LogLine, Peer, PieceMap, Settings, SpeedSample, TorrentDetails, TorrentFile, Trackers } from './models';
 
-/** Relative to the page, so it also works below /peer2/ in the hosted version. */
 export const BASE = 'api/v1';
-const SLICE = 4 * 1024 * 1024; // Vercel accepts at most 4.5 MB per request
+const SLICE = 4 * 1024 * 1024;
 
 export interface AddRequest { uri?: string; torrent?: string; save_path?: string; hold: boolean; sequential: boolean }
 
@@ -32,6 +31,10 @@ export class ApiService {
   remove(hash: string, data: boolean) { return this.call<void>('DELETE', `/torrents/${hash}?data=${data}`); }
   torrentFileUrl(hash: string): string { return `${BASE}/torrents/${hash}/metainfo`; }
   contentUrl(hash: string, index: number): string { return `${BASE}/torrents/${hash}/files/${index}/content`; }
+  magnetUrl(hash: string) { return this.call<{ info_hash: string; name: string; magnet_uri: string }>('GET', `/torrents/${hash}/magnet`); }
+  streamUrl(hash: string, index: number): string { return `${BASE}/torrents/${hash}/files/${index}/stream`; }
+  anonymousStatus() { return this.call<{ enabled: boolean; proxy: string; visible_ip: string }>('GET', '/network/anonymous'); }
+  setAnonymous(enabled: boolean, port = 9050) { return this.call<{ enabled: boolean; host: string; port: number }>('PUT', '/network/anonymous', { enabled, port }); }
 
   createJob(r: JobRequest) { return this.call<Job>('POST', '/jobs', r); }
   cancelJob(id: string) { return this.call<void>('DELETE', `/jobs/${id}`); }
@@ -41,10 +44,6 @@ export class ApiService {
   speed() { return this.call<SpeedSample[]>('GET', '/speed'); }
   folder(path: string) { return this.call<FolderListing>('GET', `/fs?path=${encodeURIComponent(path)}`); }
 
-  /**
-   * Sends files in 4 MB slices. A slice that fails is retried from the offset the server
-   * reports, so a 20 GB upload survives a short interruption.
-   */
   async upload(name: string, files: { path: string; file: File }[], signal: AbortSignal, onProgress: (sent: number) => void): Promise<string> {
     const { id } = await this.call<{ id: string }>('POST', '/uploads', { name, files: files.map((f) => ({ path: f.path, size: f.file.size })) });
     let before = 0;

@@ -7,6 +7,8 @@ export interface SelectionContext {
   availability: Uint16Array;
   /** 0 = skip, 1 = low, 2 = normal, 3 = high. */
   priority: Uint8Array;
+  /** Pieces currently needed for live video playback / seeking. */
+  urgent?: ReadonlySet<number>;
   inFlight(piece: number): boolean;
 }
 
@@ -45,10 +47,15 @@ export class RarestFirstStrategy implements IPieceSelectionStrategy {
   }
 }
 
-/** In-order download, for watching or reading a file while it arrives. */
+/** In-order download, jumping immediately to urgent video-stream pieces when requested. */
 export class SequentialStrategy implements IPieceSelectionStrategy {
   readonly name = 'sequential';
   selectPiece(c: SelectionContext): number | undefined {
+    if (c.urgent && c.urgent.size > 0) {
+      for (const i of c.urgent) {
+        if (i >= 0 && i < c.have.size && eligible(c, i)) return i;
+      }
+    }
     let best: number | undefined;
     for (let i = 0; i < c.have.size; i++) {
       if (eligible(c, i) && (best === undefined || c.priority[i] > c.priority[best])) best = i;

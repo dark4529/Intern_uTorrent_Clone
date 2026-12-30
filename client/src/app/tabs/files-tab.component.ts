@@ -9,6 +9,13 @@ export const PRIORITIES = ["Don't download", 'Low', 'Normal', 'High'];
 @Component({
   selector: 'app-files-tab',
   template: `
+    <div *ngIf="streamingFileIndex !== null" style="background: #111; padding: 8px; border-bottom: 1px solid #333;">
+      <div style="display: flex; justify-content: space-between; align-items: center; color: #eee; margin-bottom: 6px; font-size: 12px;">
+        <span>Live HTTP 206 Sequential Stream (Playing while downloading)</span>
+        <button type="button" (click)="streamingFileIndex = null" style="color: #111; background: #eee; border: 1px solid #999; padding: 2px 8px; cursor: pointer;">Close Player</button>
+      </div>
+      <video [src]="api.streamUrl(hash, streamingFileIndex)" controls autoplay style="width: 100%; max-height: 220px; background: #000;"></video>
+    </div>
     <ng-container *ngIf="data as list">
       <table class="grid">
         <thead><tr>
@@ -37,14 +44,14 @@ export const PRIORITIES = ["Don't download", 'Low', 'Normal', 'High'];
 export class FilesTabComponent extends PollingTab<TorrentFile[]> {
   readonly priorities = PRIORITIES;
   selected: ReadonlySet<number> = new Set();
+  streamingFileIndex: number | null = null;
   private anchor = 0;
 
-  constructor(private readonly api: ApiService, private readonly store: StoreService) { super(); }
+  constructor(readonly api: ApiService, private readonly store: StoreService) { super(); }
   protected load(): Promise<TorrentFile[]> { return this.api.files(this.hash); }
-  protected reset(): void { this.selected = new Set(); }
+  protected reset(): void { this.selected = new Set(); this.streamingFileIndex = null; }
   byIndex(_i: number, f: TorrentFile): number { return f.index; }
 
-  /** All files share the torrent's folder, so it is left out. */
   shortPath(p: string): string { return (this.data?.length ?? 0) > 1 ? p.slice(p.indexOf('/') + 1) : p; }
   percent(f: TorrentFile): number { return f.size > 0 ? Math.floor((f.done / f.size) * 1000) / 10 : 100; }
 
@@ -78,6 +85,7 @@ export class FilesTabComponent extends PollingTab<TorrentFile[]> {
     });
     this.store.openMenu(e, [
       set(3), set(2), set(1), set(0), null,
+      { label: 'Stream Video Live (Sequential)', disabled: f.size === 0, action: () => { this.streamingFileIndex = f.index; } },
       { label: 'Save a Copy...', disabled: f.done !== f.size, action: () => { location.href = this.api.contentUrl(this.hash, f.index); } },
     ]);
   }

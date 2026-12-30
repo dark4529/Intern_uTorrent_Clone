@@ -1,4 +1,5 @@
 import { Component, ElementRef, HostListener, ViewChild } from '@angular/core';
+import { ApiService } from './api.service';
 import { readDroppedFiles } from './dropped-files';
 import { Job } from './models';
 import { FILTERS, Menu, MenuItem, StoreService } from './store.service';
@@ -12,6 +13,8 @@ export class AppComponent {
   sidebarWidth = 168;
   detailsHeight = 250;
   readonly initialMagnet: string;
+  anonymousEnabled = false;
+  visibleIp = '';
   @ViewChild('picker', { static: true }) private readonly picker!: ElementRef<HTMLInputElement>;
 
   readonly filters: { id: string; title: string; icon: string; color?: string }[] = [
@@ -23,8 +26,7 @@ export class AppComponent {
     { id: 'inactive', title: 'Inactive', icon: 'inactive' },
   ];
 
-  constructor(readonly store: StoreService) {
-    // The browser forwards magnet: links here once this page is registered as their handler.
+  constructor(readonly store: StoreService, private readonly api: ApiService) {
     const url = new URL(location.href);
     this.initialMagnet = url.searchParams.get('magnet') ?? '';
     if (this.initialMagnet) {
@@ -32,6 +34,29 @@ export class AppComponent {
       history.replaceState(null, '', url.href);
       this.store.dialog = { kind: 'add-url' };
     }
+    void this.refreshAnonymous();
+  }
+
+  async refreshAnonymous(): Promise<void> {
+    const res = await this.api.anonymousStatus().catch(() => undefined);
+    if (res) {
+      this.anonymousEnabled = res.enabled;
+      this.visibleIp = res.visible_ip;
+    }
+  }
+
+  async toggleAnonymous(): Promise<void> {
+    await this.api.setAnonymous(!this.anonymousEnabled);
+    await this.refreshAnonymous();
+    alert(`Anonymous Mode (Tor SOCKS5): ${this.anonymousEnabled ? 'ON' : 'OFF'}\nVisible IP: ${this.visibleIp}`);
+  }
+
+  async copySelectedMagnet(): Promise<void> {
+    const hash = Array.from(this.store.selection)[0];
+    if (!hash) return;
+    const res = await this.api.magnetUrl(hash);
+    await navigator.clipboard.writeText(res.magnet_uri);
+    alert(`Copied Magnet URI:\n${res.magnet_uri}`);
   }
 
   get runningJob(): Job | undefined { return this.store.jobs.find((j) => j.status === 'running'); }
@@ -51,7 +76,7 @@ export class AppComponent {
 
   @HostListener('dragover', ['$event'])
   allowDrop(e: DragEvent): void { e.preventDefault(); }
-  /** A .torrent file opens the Add dialog; anything else is something to share. */
+
   @HostListener('drop', ['$event'])
   async drop(e: DragEvent): Promise<void> {
     e.preventDefault();
@@ -65,6 +90,7 @@ export class AppComponent {
     const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
     this.store.menu = { items, x: box.left, y: box.bottom };
   }
+
   fileMenu(): Menu {
     const s = this.store;
     return [
@@ -74,10 +100,14 @@ export class AppComponent {
       { label: 'Create New Torrent...', action: () => { s.dialog = { kind: 'create' }; } },
     ];
   }
+
   optionsMenu(): Menu {
     const all = this.store.torrents.map((t) => t.info_hash);
+    const hasSelection = this.store.selection.size === 1;
     return [
       { label: 'Preferences...', action: () => { this.store.dialog = { kind: 'preferences' }; } },
+      { label: 'Copy Magnet URI for Selected Torrent', disabled: !hasSelection, action: () => void this.copySelectedMagnet() },
+      { label: `Anonymous Mode (Tor SOCKS5)${this.visibleIp ? ' — ' + this.visibleIp : ''}`, checked: this.anonymousEnabled, action: () => void this.toggleAnonymous() },
       { label: 'Open Magnet Links with This Client', action: () => navigator.registerProtocolHandler('magnet', `${document.baseURI}?magnet=%s`, document.title) },
       null,
       { label: 'Start All Torrents', disabled: !all.length, action: () => this.store.act('start', all) },
@@ -85,6 +115,7 @@ export class AppComponent {
       { label: 'Stop All Torrents', disabled: !all.length, action: () => this.store.act('stop', all) },
     ];
   }
+
   helpMenu(): Menu { return [{ label: 'About', action: () => { this.store.dialog = { kind: 'about' }; } }]; }
 
   remove(): void { this.store.dialog = { kind: 'remove', hashes: Array.from(this.store.selection) }; }
@@ -100,7 +131,6 @@ export class AppComponent {
     el.addEventListener('lostpointercapture', () => el.removeEventListener('pointermove', move), { once: true });
   }
 
-  /** Keeps the menu inside the window. */
   menuLeft(x: number): number { return Math.min(x, innerWidth - 250); }
   menuTop(y: number, items: Menu): number { return Math.max(0, Math.min(y, innerHeight - 8 - items.reduce((h, i) => h + (i ? 22 : 7), 4))); }
 }

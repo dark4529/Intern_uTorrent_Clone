@@ -12,7 +12,7 @@ import { Choker } from './choker.js';
 import { PeerOwner, PeerSession } from './peer-session.js';
 import { BlockRequest, PartialPiece, PieceManager } from './piece-manager.js';
 import { SpeedMeter, TokenBucketLimiter } from './rate.js';
-import { RarestFirstStrategy, SequentialStrategy } from './selection.js';
+import { IPieceSelectionStrategy, RarestFirstStrategy, SelectionContext, SequentialStrategy } from './selection.js';
 import { Storage } from './storage.js';
 import { BLOCK, decodeCompactPeers, encodeCompactPeers } from './wire.js';
 
@@ -54,7 +54,6 @@ export interface TrackerState {
   peers: number;
   nextAt: number;
   failures: number;
-  /** The tracker has accepted our "started" event. */
   joined: boolean;
 }
 
@@ -78,7 +77,6 @@ const MAX_METADATA = 16 * 1024 * 1024;
 const MAX_UNWRITTEN = 128 * 1024 * 1024;
 const MAX_CANDIDATES = 1000;
 
-/** One torrent and its swarm: finds peers, schedules blocks, verifies pieces, seeds them back. */
 export class Torrent implements PeerOwner {
   readonly infoHash: Buffer;
   readonly hash: string;
@@ -88,6 +86,7 @@ export class Torrent implements PeerOwner {
   readonly up = new SpeedMeter();
   readonly down = new SpeedMeter();
   readonly trackers: TrackerState[];
+  readonly urgentPieces = new Set<number>();
   savePath: string;
   name: string;
   meta?: Metainfo;
@@ -130,8 +129,6 @@ export class Torrent implements PeerOwner {
     if (init.meta) this.attach(init.meta, init.filePriorities);
   }
 
-  // ---- derived state -------------------------------------------------------
-
   get peerId(): Buffer { return this.ctx.peerId; }
   get listenPort(): number { return this.ctx.listenPort; }
   get dhtPort(): number | undefined { return this.ctx.dht?.port; }
@@ -145,9 +142,18 @@ export class Torrent implements PeerOwner {
   get haveBytes(): number { return this.fileDone.reduce((a, b) => a + b, 0); }
   get sequential(): boolean { return this.sequential_; }
 
+  private wrapStrategy(base: IPieceSelectionStrategy): IPieceSelectionStrategy {
+    return {
+      name: base.name,
+      selectPiece: (c: SelectionContext) => base.selectPiece({ ...c, urgent: this.urgentPieces }),
+    };
+  }
+
   set sequential(v: boolean) {
     this.sequential_ = v;
-    if (this.pieces) this.pieces.strategy = v ? new SequentialStrategy() : new RarestFirstStrategy();
+    if (this.pieces) {
+      this.pieces.strategy = this.wrapStrategy(v ? new SequentialStrategy() : new RarestFirstStrategy());
+    }
   }
 
   get state(): State {
@@ -160,7 +166,6 @@ export class Torrent implements PeerOwner {
     return this.complete ? 'SEEDING' : 'DOWNLOADING';
   }
 
-  /** Distributed copies in the swarm, ours included: whole copies plus the share of pieces above that. */
   get swarmAvailability(): number {
     if (!this.pieces || this.mode === 'stopped') return 0;
     const { availability, have } = this.pieces;
@@ -175,13 +180,11 @@ export class Torrent implements PeerOwner {
 
   private get transferring(): boolean { return this.mode === 'running' && !this.hold && !this.checking && !this.error && this.meta !== undefined; }
 
-  // ---- lifecycle -----------------------------------------------------------
-
   private attach(meta: Metainfo, priorities?: number[]): void {
     this.meta = meta;
     this.name = meta.name;
     this.storage = new Storage(meta, this.savePath, join(this.ctx.stateDir, `${this.hash}.parts`));
-    this.pieces = new PieceManager(new Bitfield(meta.pieceCount), (i) => this.storage!.pieceSize(i), new RarestFirstStrategy());
+    this.pieces = new PieceManager(new Bitfield(meta.pieceCount), (i) => this.storage!.pieceSize(i), this.wrapStrategy(new RarestFirstStrategy()));
     this.sequential = this.sequential_;
     this.filePriority = meta.files.map((_, i) => priorities?.[i] ?? 2);
     this.fileDone = meta.files.map(() => 0);
@@ -190,7 +193,6 @@ export class Torrent implements PeerOwner {
 
   private get resumePath(): string { return join(this.ctx.stateDir, `${this.hash}.resume`); }
 
-  /** Restores progress. Files changed since the last run are re-hashed instead of trusted. */
   async open(knownComplete = false): Promise<void> {
     if (!this.storage || !this.pieces) return;
     await this.storage.init();
@@ -230,7 +232,6 @@ export class Torrent implements PeerOwner {
     const lane = async (): Promise<void> => {
       while (next < job.total && !this.closing) {
         const i = next++;
-        // A missing or short file simply means the piece is not there.
         const digest = await this.ctx.pool.run({ kind: 'sha1', segments: this.storage!.segments(i) }).catch(() => undefined);
         if (digest?.equals(this.expectedHash(i))) this.credit(i);
         job.done++;
@@ -257,7 +258,6 @@ export class Torrent implements PeerOwner {
     this.refresh();
   }
 
-  /** Keeps connections open but stops all transfers. */
   pause(): void {
     this.mode = 'paused';
     for (const p of this.peers) {
@@ -281,10 +281,8 @@ export class Torrent implements PeerOwner {
     await this.saveResume();
   }
 
-  /** Waits until pieces that are already complete have reached the disk. */
   private async settled(): Promise<void> { while (this.unwritten > 0) await new Promise((r) => setTimeout(r, 20)); }
 
-  /** Process shutdown. The stored mode is kept so the torrent continues next time. */
   async close(): Promise<void> {
     this.closing = true;
     if (this.mode !== 'stopped') await Promise.race([this.announceAll('stopped'), new Promise((r) => setTimeout(r, 1500))]);
@@ -307,10 +305,8 @@ export class Torrent implements PeerOwner {
     await rm(join(this.ctx.stateDir, `${this.hash}.parts`), { recursive: true, force: true });
   }
 
-  /** Confirms the Add Torrent dialog: the user has chosen files, the transfer may begin. */
   release(): void { this.hold = false; this.refresh(); }
 
-  /** Changes the destination while the Add Torrent dialog is open, before anything was written. */
   async relocate(path: string): Promise<void> {
     if (!this.hold || this.checking) throw new Error('the folder can only be changed before the download starts');
     if (path === this.savePath) return;
@@ -321,8 +317,6 @@ export class Torrent implements PeerOwner {
     for (const p of this.readyPeers()) if (p.bitfield) this.pieces!.addPeer(p.bitfield);
     await this.open();
   }
-
-  // ---- file selection ------------------------------------------------------
 
   async setFilePriority(files: number[], priority: number): Promise<void> {
     if (!this.meta || !this.storage || !this.pieces) throw new Error('metadata is not available yet');
@@ -341,7 +335,6 @@ export class Torrent implements PeerOwner {
     this.refresh();
   }
 
-  /** A piece takes the highest priority of the files it touches, so shared boundary pieces are kept. */
   private applyPriorities(): void {
     const next = new Uint8Array(this.meta!.pieceCount);
     this.meta!.files.forEach((f, i) => {
@@ -362,9 +355,6 @@ export class Torrent implements PeerOwner {
 
   private expectedHash(i: number): Buffer { return this.meta!.pieces.subarray(i * 20, i * 20 + 20); }
 
-  // ---- timers --------------------------------------------------------------
-
-  /** Once a second. */
   tick(): void {
     const now = Date.now();
     this.seconds++;
@@ -385,13 +375,10 @@ export class Torrent implements PeerOwner {
     if (this.resumeDirty && this.seconds % 30 === 0) void this.saveResume().catch(() => undefined);
   }
 
-  /** Ten times a second: continues transfers that a rate limit had paused. */
   pump(): void {
     if (!this.transferring) return;
     for (const p of this.peers) { p.pumpUploads(); this.fill(p); }
   }
-
-  // ---- discovery -----------------------------------------------------------
 
   private announceAll(event: AnnounceEvent): Promise<unknown> {
     return Promise.all(this.trackers.filter((t) => t.joined).map((t) => this.announceTo(t, event)));
@@ -409,7 +396,6 @@ export class Torrent implements PeerOwner {
       const r = await announce(t.url, {
         infoHash: this.infoHash, peerId: this.peerId, port: this.listenPort, event, numWant: 50,
         uploaded: this.up.total, downloaded: this.down.total,
-        // Size is unknown before the metadata arrives; any non-zero value marks us as a leecher.
         left: this.meta ? this.meta.length - this.haveBytes : BLOCK,
       });
       Object.assign(t, { status: 'working', message: '', seeds: r.seeders, peers: r.leechers, failures: 0, joined: event !== 'stopped', nextAt: Date.now() + Math.max(30, r.interval) * 1000 });
@@ -427,7 +413,6 @@ export class Torrent implements PeerOwner {
     await this.ctx.dht!.findPeers(this.infoHash, this.listenPort, (found) => {
       for (const p of found) { seen.add(`${p.host}:${p.port}`); this.addCandidate(p.host, p.port, 'DHT'); }
     });
-    // An empty routing table is normal right after start, so look again soon.
     const retry = this.ctx.dht!.nodeCount === 0 ? 10_000 : seen.size === 0 ? 60_000 : 5 * 60_000;
     this.dhtStatus = { message: this.ctx.dht!.nodeCount > 0 ? 'working' : 'no nodes', peers: seen.size, nextAt: Date.now() + retry };
   }
@@ -452,7 +437,6 @@ export class Torrent implements PeerOwner {
     }
   }
 
-  /** Forgets earlier delays, because this client now needs peers it had no use for before. */
   private redial(): void {
     for (const c of this.candidates.values()) if (c.nextTry !== Infinity) { c.nextTry = 0; c.failures = 0; }
   }
@@ -460,11 +444,10 @@ export class Torrent implements PeerOwner {
   private dial(c: Candidate): void {
     const socket = new Socket();
     socket.setNoDelay(true);
-    socket.connect(c.port, c.host); // must come first: the session writes its handshake at once
+    socket.connect(c.port, c.host);
     this.peers.add(new PeerSession(socket, c.host, c.port, true, this));
   }
 
-  /** Accepts an inbound connection that asked for this torrent. */
   accept(p: PeerSession): boolean {
     if (this.mode !== 'running' || this.checking || this.error || this.peers.size >= this.ctx.maxPeers || this.ctx.isBanned(p.host, p.port)) return false;
     this.peers.add(p);
@@ -487,17 +470,14 @@ export class Torrent implements PeerOwner {
     }
   }
 
-  // ---- PeerOwner: connection events ----------------------------------------
-
   onReady(p: PeerSession): boolean {
     if (p.peerId!.equals(this.peerId)) {
       const self = this.candidates.get(`${p.host}:${p.port}`);
-      if (self) self.nextTry = Infinity; // trackers and DHT hand our own address back to us
+      if (self) self.nextTry = Infinity;
       return false;
     }
     const twin = [...this.peers].find((o) => o !== p && o.ready && o.peerId!.equals(p.peerId!));
     if (twin) {
-      // Both sides dialled at once. Both apply the same rule, so the same connection survives.
       const keepOutgoing = Buffer.compare(this.peerId, p.peerId!) < 0;
       if (twin.outgoing === p.outgoing || twin.outgoing === keepOutgoing) return false;
       twin.close('duplicate connection');
@@ -519,7 +499,6 @@ export class Torrent implements PeerOwner {
     }
     const c = p.outgoing ? this.candidates.get(`${p.host}:${p.port}`) : undefined;
     if (c && ++c.failures > 8) this.candidates.delete(`${p.host}:${p.port}`);
-    // A seed needs nothing from a peer that hung up. If that peer wants more, it will call us.
     else if (c && p.peerId && this.complete) c.nextTry = Math.max(c.nextTry, Date.now() + 10 * 60_000);
     if (p.peerId && !p.peerId.equals(this.peerId)) this.listener.log(this, 'info', `Disconnected from ${p.address}: ${reason}`);
     for (const o of this.peers) this.fill(o);
@@ -533,7 +512,6 @@ export class Torrent implements PeerOwner {
     this.fill(p);
   }
 
-  /** Two seeds have nothing to trade; do not dial this one again for a while. */
   private partWays(p: PeerSession): void {
     const c = this.candidates.get(p.address);
     if (c) c.nextTry = Date.now() + 30 * 60_000;
@@ -558,8 +536,6 @@ export class Torrent implements PeerOwner {
     for (const a of decodeCompactPeers(msg['added']).slice(0, 100)) this.addCandidate(a.host, a.port, 'PEX');
   }
 
-  // ---- PeerOwner: metadata exchange (BEP-9) --------------------------------
-
   onMetadataOffered(p: PeerSession, size: number): void {
     if (this.meta || size <= 0 || size > MAX_METADATA || this.metadataFetches.has(p)) return;
     const count = Math.ceil(size / BLOCK);
@@ -583,7 +559,6 @@ export class Torrent implements PeerOwner {
 
     this.metadataFetches.delete(p);
     const raw = Buffer.concat(fetch.parts as Buffer[]);
-    // The magnet link's hash is the only thing we trust; it proves these bytes are genuine.
     if (!createHash('sha1').update(raw).digest().equals(this.infoHash)) {
       this.listener.log(this, 'warn', `${p.address} sent metadata that does not match the info-hash`);
       this.ctx.ban(p.host, p.remoteListenPort ?? p.port);
@@ -612,13 +587,10 @@ export class Torrent implements PeerOwner {
     this.refresh();
   }
 
-  // ---- download path -------------------------------------------------------
-
   private updateInterest(p: PeerSession): void {
     p.setInterested(this.transferring && this.pieces!.isInteresting(p.bitfield));
   }
 
-  /** Re-evaluates every peer after the state or the file selection changed. */
   private refresh(): void {
     if (!this.pieces) return;
     if (this.transferring) void this.storage!.createEmptyFiles((i) => this.filePriority[i] > 0).catch((e: Error) => this.fail(e.message));
@@ -630,11 +602,9 @@ export class Torrent implements PeerOwner {
     this.checkFinished();
   }
 
-  /** Keeps a peer's request pipeline full. */
   private fill(p: PeerSession): void {
     if (!this.transferring || !p.ready || p.peerChoking || !p.amInterested || this.unwritten > MAX_UNWRITTEN) return;
     const depth = p.snubbed ? 1 : p.pipelineDepth;
-    // Top up in batches; one tiny packet per block would waste both CPU and bandwidth.
     if (p.inflight.size > depth / 2) return;
     p.batch(() => {
       while (p.inflight.size < depth && this.ctx.down.available(BLOCK) && this.downLimit.available(BLOCK)) {
@@ -678,6 +648,7 @@ export class Torrent implements PeerOwner {
       for (const p of peers) p.parole = false;
       const before = this.storage!.slices(index).filter((s) => !this.isFileComplete(s.file)).map((s) => s.file);
       this.pieces!.verified(index);
+      this.urgentPieces.delete(index);
       for (const s of this.storage!.slices(index)) this.fileDone[s.file] += s.length;
       this.resumeDirty = true;
       for (const p of this.readyPeers()) {
@@ -695,10 +666,6 @@ export class Torrent implements PeerOwner {
     }
   }
 
-  /**
-   * One contributor: it is guilty. Several: nobody can tell which block was bad, so each
-   * goes on parole and must deliver a whole piece alone, which settles the question.
-   */
   private rejectPiece(index: number, size: number, peers: PeerSession[]): void {
     this.hashFailures++;
     this.wasted += size;
@@ -727,8 +694,6 @@ export class Torrent implements PeerOwner {
     this.listener.log(this, 'error', message);
     for (const p of [...this.peers]) p.close(message);
   }
-
-  // ---- upload path ---------------------------------------------------------
 
   canServe(r: BlockRequest): boolean {
     return this.transferring && r.piece < this.meta!.pieceCount && this.pieces!.have.has(r.piece) && r.begin + r.length <= this.storage!.pieceSize(r.piece);

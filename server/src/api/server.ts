@@ -1,11 +1,14 @@
 import { existsSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import https from 'node:https';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import express, { NextFunction, Request, Response } from 'express';
 import type { EventStore } from '../db/mongo.js';
 import type { Repository } from '../db/mysql.js';
+import { getProxyAgent, proxyConfig } from '../discovery/tracker-client.js';
 import { UserError } from '../errors.js';
 import type { Session } from '../session.js';
+import { buildMagnet } from '../torrent/magnet.js';
 import type { UploadStore } from '../uploads.js';
 import { details, files, peers, pieces, summary, trackers } from './views.js';
 
@@ -27,10 +30,6 @@ const optional = <T>(v: unknown, read: (v: unknown) => T): T | undefined => (v =
 
 const SETTINGS = ['download_dir', 'ul_limit_bps', 'dl_limit_bps', 'max_peers', 'upload_slots', 'auto_extract', 'compression_level'];
 
-/**
- * The API can read and delete local files and has no login. Binding to loopback keeps other
- * computers out; these checks keep out other web sites open in the same browser.
- */
 export function sameMachineOnly(req: Request, res: Response, next: NextFunction): void {
   const local = /^(https?:\/\/)?(localhost|127\.0\.0\.1)(:\d+)?$/;
   const { host, origin } = req.headers;
@@ -55,8 +54,6 @@ export function createApi(d: Deps): express.Express {
     return rest === '' || (rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
   };
 
-  // ---- live updates --------------------------------------------------------
-
   api.get('/stream', (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' });
     const push = async (): Promise<void> => {
@@ -68,8 +65,6 @@ export function createApi(d: Deps): express.Express {
     const timer = setInterval(send, 1000);
     req.on('close', () => clearInterval(timer));
   });
-
-  // ---- torrents ------------------------------------------------------------
 
   api.get('/torrents', wrap((req, res) => {
     const filter = typeof req.query['filter'] === 'string' ? req.query['filter'] : 'all';
@@ -100,6 +95,13 @@ export function createApi(d: Deps): express.Express {
     res.attachment(`${torrent.name}.torrent`).type('application/x-bittorrent').send(data);
   }));
 
+  api.get('/torrents/:hash/magnet', wrap((req, res) => {
+    const { torrent } = session.find(req.params['hash']);
+    const urls = torrent.trackers.length > 0 ? torrent.trackers.map((t) => t.url) : session.defaultTrackers;
+    const magnetUri = buildMagnet(torrent.infoHash, torrent.name, urls);
+    res.json({ info_hash: torrent.hash, name: torrent.name, magnet_uri: magnetUri });
+  }));
+
   api.get('/torrents/:hash/files/:index/content', wrap((req, res) => {
     const { torrent: t } = session.find(req.params['hash']);
     const i = Number(req.params['index']);
@@ -107,6 +109,82 @@ export function createApi(d: Deps): express.Express {
     if (!file) throw new UserError('No such file', 404);
     if (!t.isFileComplete(i)) throw new UserError('This file is not complete yet', 409);
     res.download(t.storage!.filePath(i), file.path[file.path.length - 1], { dotfiles: 'allow' });
+  }));
+
+  api.get('/torrents/:hash/files/:index/stream', wrap(async (req, res) => {
+    const { torrent: t } = session.find(req.params['hash']);
+    const i = Number(req.params['index']);
+    const file = t.meta?.files[i];
+    if (!file || !t.storage || !t.pieces) throw new UserError('No such file', 404);
+
+    if (!t.sequential) t.sequential = true;
+    if ((t.filePriority[i] ?? 0) === 0) await session.setPriority(t.hash, [i], 3);
+
+    const fileSize = file.length;
+    const pieceLength = t.meta!.pieceLength;
+    const fileGlobalStart = file.offset;
+    const [, lastFilePiece] = t.storage.piecesOf(i);
+
+    const range = req.headers.range;
+    let start = 0;
+    let end = Math.min(1024 * 1024 - 1, fileSize - 1);
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      start = Number(parts[0]);
+      end = parts[1] ? Number(parts[1]) : Math.min(start + 2 * 1024 * 1024 - 1, fileSize - 1);
+    }
+    if (start >= fileSize || end >= fileSize || start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` }).end();
+      return;
+    }
+
+    const startPiece = Math.floor((fileGlobalStart + start) / pieceLength);
+    const endPiece = Math.floor((fileGlobalStart + end) / pieceLength);
+    const lookaheadEnd = Math.min(lastFilePiece, endPiece + 3);
+
+    // Prioritize these exact pieces (plus 3 lookahead pieces) immediately in SequentialStrategy
+    const requested: number[] = [];
+    for (let p = startPiece; p <= lookaheadEnd; p++) {
+      if (!t.pieces.have.has(p)) {
+        t.urgentPieces.add(p);
+        requested.push(p);
+      }
+    }
+
+    try {
+      while (!req.destroyed && t.mode !== 'stopped' && !t.error) {
+        let ready = true;
+        for (let p = startPiece; p <= endPiece; p++) {
+          if (!t.pieces.have.has(p)) { ready = false; break; }
+        }
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    } finally {
+      for (const p of requested) t.urgentPieces.delete(p);
+    }
+    if (req.destroyed) return;
+
+    const buffers: Buffer[] = [];
+    for (let p = startPiece; p <= endPiece; p++) {
+      const pieceBuf = await t.storage.readPiece(p);
+      const pieceGlobalStart = p * pieceLength;
+      const sliceFrom = Math.max(0, fileGlobalStart + start - pieceGlobalStart);
+      const sliceTo = Math.min(pieceBuf.length, fileGlobalStart + end + 1 - pieceGlobalStart);
+      buffers.push(pieceBuf.subarray(sliceFrom, sliceTo));
+    }
+    const chunk = Buffer.concat(buffers);
+
+    const ext = extname(file.path[file.path.length - 1]).toLowerCase();
+    const mime = ext === '.webm' ? 'video/webm' : ext === '.mkv' ? 'video/x-matroska' : 'video/mp4';
+
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunk.length,
+      'Content-Type': mime,
+    });
+    res.end(chunk);
   }));
 
   api.patch('/torrents/:hash', json, wrap(async (req, res) => {
@@ -133,8 +211,6 @@ export function createApi(d: Deps): express.Express {
     await session.remove(req.params['hash'], req.query['data'] === 'true');
     res.status(204).end();
   }));
-
-  // ---- uploads and torrent creation ----------------------------------------
 
   api.post('/uploads', json, wrap(async (req, res) => {
     const b = req.body as Record<string, unknown>;
@@ -173,7 +249,33 @@ export function createApi(d: Deps): express.Express {
     }));
   }));
 
-  // ---- everything else -----------------------------------------------------
+  api.get('/network/anonymous', wrap(async (_req, res) => {
+    const visibleIp = await new Promise<string>((resolveIp) => {
+      const target = 'https://api.ipify.org?format=json';
+      const req = https.get(target, { agent: getProxyAgent(target), timeout: 4000 }, (r) => {
+        let body = '';
+        r.on('data', (c) => { body += c; });
+        r.on('end', () => {
+          try { resolveIp(JSON.parse(body).ip || 'Unknown'); } catch { resolveIp('Unknown'); }
+        });
+      });
+      req.on('error', () => resolveIp(proxyConfig.enabled ? 'Tor Proxy Offline (Start Tor on 9050/9150)' : 'Offline'));
+      req.on('timeout', () => { req.destroy(); resolveIp('Timed out'); });
+    });
+
+    res.json({
+      enabled: proxyConfig.enabled,
+      proxy: `${proxyConfig.host}:${proxyConfig.port}`,
+      visible_ip: visibleIp,
+    });
+  }));
+
+  api.put('/network/anonymous', json, wrap((req, res) => {
+    const b = req.body as Record<string, unknown>;
+    proxyConfig.enabled = b['enabled'] === true;
+    if (typeof b['port'] === 'number') proxyConfig.port = b['port'];
+    res.json(proxyConfig);
+  }));
 
   api.get('/settings', (_req, res) => { res.json({ ...session.settings, default_trackers: session.defaultTrackers }); });
   api.put('/settings', json, wrap(async (req, res) => {
@@ -183,7 +285,6 @@ export function createApi(d: Deps): express.Express {
   api.get('/logs', wrap(async (_req, res) => { res.json(await d.events.recentLogs(300)); }));
   api.get('/speed', wrap(async (_req, res) => { res.json(await d.events.speedHistory(new Date(Date.now() - 15 * 60_000))); }));
 
-  /** Folder listing for the file picker: a web page cannot learn a local path by itself. */
   api.get('/fs', wrap(async (req, res) => {
     const path = typeof req.query['path'] === 'string' ? req.query['path'] : '';
     if (!path && process.platform === 'win32' && !d.browseRoot) {

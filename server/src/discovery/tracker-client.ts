@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
-import { get as httpGet } from 'node:http';
+import { Agent, get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 import { decode, isDict } from '../bencode/bencode.js';
 import { decodeCompactPeers } from '../engine/wire.js';
 
@@ -23,6 +24,19 @@ export interface AnnounceResult {
   seeders: number;
   leechers: number;
   peers: { host: string; port: number }[];
+}
+
+export const proxyConfig = {
+  enabled: false,
+  host: '127.0.0.1',
+  port: 9050,
+};
+
+export function getProxyAgent(targetUrl: string): Agent | undefined {
+  if (!proxyConfig.enabled) return undefined;
+  const host = new URL(targetUrl).hostname;
+  if (host === '127.0.0.1' || host === 'localhost') return undefined;
+  return new SocksProxyAgent(`socks5h://${proxyConfig.host}:${proxyConfig.port}`) as unknown as Agent;
 }
 
 export const PROTOCOL_ID = 0x41727101980n;
@@ -55,7 +69,8 @@ async function announceHttp(u: URL, p: AnnounceParams): Promise<AnnounceResult> 
 
 function download(url: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const req = (url.startsWith('https:') ? httpsGet : httpGet)(url, (res) => {
+    const agent = getProxyAgent(url);
+    const req = (url.startsWith('https:') ? httpsGet : httpGet)(url, { agent }, (res) => {
       if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
       const chunks: Buffer[] = [];
       let size = 0;
@@ -91,7 +106,7 @@ async function announceUdp(u: URL, p: AnnounceParams): Promise<AnnounceResult> {
     req.writeBigUInt64BE(BigInt(p.left), 64);
     req.writeBigUInt64BE(BigInt(p.uploaded), 72);
     req.writeUInt32BE(p.event ? EVENT_CODE[p.event] : 0, 80);
-    p.peerId.copy(req, 88, 16, 20); // key: lets the tracker recognise us if our address changes
+    p.peerId.copy(req, 88, 16, 20);
     req.writeInt32BE(p.numWant, 92);
     req.writeUInt16BE(p.port, 96);
     const res = await exchange(socket, req, Action.ANNOUNCE, 20);
