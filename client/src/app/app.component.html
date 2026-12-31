@@ -1,74 +1,96 @@
-<nav class="menubar">
-  <button (click)="menuBar($event, fileMenu())">File</button>
-  <button (click)="menuBar($event, optionsMenu())">Options</button>
-  <button (click)="menuBar($event, helpMenu())">Help</button>
-</nav>
-
-<div class="toolbar" role="toolbar">
-  <button title="Add Torrent" aria-label="Add Torrent" (click)="openFile()"><app-icon name="add"></app-icon></button>
-  <button title="Add Torrent from URL" aria-label="Add Torrent from URL" (click)="store.dialog = { kind: 'add-url' }"><app-icon name="link"></app-icon></button>
-  <button title="Create New Torrent" aria-label="Create New Torrent" (click)="store.dialog = { kind: 'create' }"><app-icon name="create"></app-icon></button>
-  <hr>
-  <button title="Remove" aria-label="Remove" [disabled]="!store.selected.length" (click)="remove()"><app-icon name="remove"></app-icon></button>
-  <hr>
-  <button title="Start" aria-label="Start" class="go" [disabled]="!store.selected.length" (click)="store.act('start')"><app-icon name="start" [solid]="true"></app-icon></button>
-  <button title="Pause" aria-label="Pause" [disabled]="!store.selected.length" (click)="store.act('pause')"><app-icon name="pause"></app-icon></button>
-  <button title="Stop" aria-label="Stop" [disabled]="!store.selected.length" (click)="store.act('stop')"><app-icon name="stop" [solid]="true"></app-icon></button>
-  <hr>
-  <button title="Preferences" aria-label="Preferences" (click)="store.dialog = { kind: 'preferences' }"><app-icon name="settings"></app-icon></button>
-  <label class="search"><app-icon name="search"></app-icon><input type="text" placeholder="Filter by name" aria-label="Filter by name" [(ngModel)]="store.search"></label>
-</div>
-<input #picker type="file" accept=".torrent" hidden (change)="picked($event)">
-
-<main>
-  <aside [style.width.px]="sidebarWidth">
-    <button *ngFor="let f of filters; let first = first" [class.child]="!first" [class.selected]="store.filter === f.id" (click)="store.filter = f.id">
-      <app-icon [name]="f.icon" [style.color]="f.color"></app-icon>{{ f.title }} ({{ count(f.id) }})
-    </button>
-    <ng-container *ngIf="store.labels.length">
-      <p>Labels</p>
-      <button *ngFor="let l of store.labels" class="child" [class.selected]="store.filter === 'label:' + l" (click)="store.filter = 'label:' + l"><app-icon name="label"></app-icon>{{ l }} ({{ labelCount(l) }})</button>
-    </ng-container>
-  </aside>
-  <div class="split v" (pointerdown)="drag($event, 'sidebar')"></div>
-  <section>
-    <app-torrent-list></app-torrent-list>
-    <div class="split h" (pointerdown)="drag($event, 'details')"></div>
-    <app-details [style.height.px]="detailsHeight"></app-details>
-  </section>
-</main>
-
-<footer>
-  <ng-container *ngIf="store.stats as s; else connecting">
-    <span class="node" [class.error]="!store.connected">{{ store.connected ? store.node : 'Not connected to the client' }}</span>
-    <button *ngIf="runningJob as j" class="job" (click)="store.dialog = { kind: 'create' }">{{ j.stage === 'hashing' ? 'Hashing' : 'Compressing' }} {{ j.name }}: {{ (j.done / j.total * 100).toFixed(1) }}%</button>
-    <span class="gap"></span>
-    <span>DHT: {{ s.dht_nodes }} {{ s.dht_nodes === 1 ? 'node' : 'nodes' }}</span>
-    <span>Disk: {{ s.disk_free | bytes }} free</span>
-    <span>D: {{ s.dl_speed_bps | speed: false }}  T: {{ s.downloaded | bytes }}</span>
-    <span>U: {{ s.ul_speed_bps | speed: false }}  T: {{ s.uploaded | bytes }}</span>
-  </ng-container>
-  <ng-template #connecting><span class="node">Connecting...</span></ng-template>
-</footer>
-
-<ng-container [ngSwitch]="store.dialog?.kind">
-  <app-add-url-dialog *ngSwitchCase="'add-url'" [initial]="initialMagnet"></app-add-url-dialog>
-  <app-add-dialog *ngSwitchCase="'add'"></app-add-dialog>
-  <app-create-dialog *ngSwitchCase="'create'"></app-create-dialog>
-  <app-remove-dialog *ngSwitchCase="'remove'"></app-remove-dialog>
-  <app-limits-dialog *ngSwitchCase="'limits'"></app-limits-dialog>
-  <app-label-dialog *ngSwitchCase="'label'"></app-label-dialog>
-  <app-preferences-dialog *ngSwitchCase="'preferences'"></app-preferences-dialog>
-  <app-about-dialog *ngSwitchCase="'about'"></app-about-dialog>
-</ng-container>
-<app-message-dialog *ngIf="store.notice"></app-message-dialog>
-
-<ng-container *ngIf="store.menu as m">
-  <div class="menu-back" (mousedown)="store.menu = undefined" (contextmenu)="$event.preventDefault(); store.menu = undefined"></div>
-  <div class="menu" role="menu" [style.left.px]="menuLeft(m.x)" [style.top.px]="menuTop(m.y, m.items)">
-    <ng-container *ngFor="let i of m.items">
-      <button *ngIf="i; else separator" role="menuitem" [disabled]="i.disabled" [class.bold]="i.bold" (click)="choose(i)"><b>{{ i.checked ? '✓' : '' }}</b>{{ i.label }}</button>
-      <ng-template #separator><hr></ng-template>
-    </ng-container>
+<ng-template #videoOnlyView>
+  <div style="position: fixed; inset: 0; background: #0a0a0a; color: #f3f3f3; display: flex; flex-direction: column; font-family: system-ui, sans-serif; z-index: 9999;">
+    <div style="display: flex; justify-content: space-between; align-items: center; padding: 12px 20px; background: #161616; border-bottom: 1px solid #2a2a2a;">
+      <div>
+        <strong style="font-size: 14px;">{{ playerTitle }}</strong>
+        <span style="margin-left: 12px; font-size: 12px; color: #4ade80;">● Streaming Video Only (HTTP 206 Sequential)</span>
+      </div>
+      <button type="button" (click)="exitPlayerOnly()" style="background: #262626; color: #fff; border: 1px solid #444; padding: 6px 12px; border-radius: 4px; cursor: pointer;">
+        Show Full Torrent Client
+      </button>
+    </div>
+    <div style="flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px;">
+      <video *ngIf="playerStreamUrl; else loadingStream" [src]="playerStreamUrl" controls autoplay style="width: 100%; max-width: 1100px; max-height: 82vh; background: #000; border-radius: 6px; box-shadow: 0 12px 36px rgba(0,0,0,0.7);"></video>
+      <ng-template #loadingStream>
+        <div style="color: #aaa; font-size: 15px;">Fetching torrent metadata from peers... playback starts automatically.</div>
+      </ng-template>
+    </div>
   </div>
+</ng-template>
+
+<ng-container *ngIf="!playerOnlyMode; else videoOnlyView">
+  <nav class="menubar">
+    <button (click)="menuBar($event, fileMenu())">File</button>
+    <button (click)="menuBar($event, optionsMenu())">Options</button>
+    <button (click)="menuBar($event, helpMenu())">Help</button>
+  </nav>
+
+  <div class="toolbar" role="toolbar">
+    <button title="Add Torrent" aria-label="Add Torrent" (click)="openFile()"><app-icon name="add"></app-icon></button>
+    <button title="Add Torrent from URL" aria-label="Add Torrent from URL" (click)="store.dialog = { kind: 'add-url' }"><app-icon name="link"></app-icon></button>
+    <button title="Create New Torrent" aria-label="Create New Torrent" (click)="store.dialog = { kind: 'create' }"><app-icon name="create"></app-icon></button>
+    <hr>
+    <button title="Remove" aria-label="Remove" [disabled]="!store.selected.length" (click)="remove()"><app-icon name="remove"></app-icon></button>
+    <hr>
+    <button title="Start" aria-label="Start" class="go" [disabled]="!store.selected.length" (click)="store.act('start')"><app-icon name="start" [solid]="true"></app-icon></button>
+    <button title="Pause" aria-label="Pause" [disabled]="!store.selected.length" (click)="store.act('pause')"><app-icon name="pause"></app-icon></button>
+    <button title="Stop" aria-label="Stop" [disabled]="!store.selected.length" (click)="store.act('stop')"><app-icon name="stop" [solid]="true"></app-icon></button>
+    <hr>
+    <button title="Preferences" aria-label="Preferences" (click)="store.dialog = { kind: 'preferences' }"><app-icon name="settings"></app-icon></button>
+    <label class="search"><app-icon name="search"></app-icon><input type="text" placeholder="Filter by name" aria-label="Filter by name" [(ngModel)]="store.search"></label>
+  </div>
+  <input #picker type="file" accept=".torrent" hidden (change)="picked($event)">
+
+  <main>
+    <aside [style.width.px]="sidebarWidth">
+      <button *ngFor="let f of filters; let first = first" [class.child]="!first" [class.selected]="store.filter === f.id" (click)="store.filter = f.id">
+        <app-icon [name]="f.icon" [style.color]="f.color"></app-icon>{{ f.title }} ({{ count(f.id) }})
+      </button>
+      <ng-container *ngIf="store.labels.length">
+        <p>Labels</p>
+        <button *ngFor="let l of store.labels" class="child" [class.selected]="store.filter === 'label:' + l" (click)="store.filter = 'label:' + l"><app-icon name="label"></app-icon>{{ l }} ({{ labelCount(l) }})</button>
+      </ng-container>
+    </aside>
+    <div class="split v" (pointerdown)="drag($event, 'sidebar')"></div>
+    <section>
+      <app-torrent-list></app-torrent-list>
+      <div class="split h" (pointerdown)="drag($event, 'details')"></div>
+      <app-details [style.height.px]="detailsHeight"></app-details>
+    </section>
+  </main>
+
+  <footer>
+    <ng-container *ngIf="store.stats as s; else connecting">
+      <span class="node" [class.error]="!store.connected">{{ store.connected ? store.node : 'Not connected to the client' }}</span>
+      <button *ngIf="runningJob as j" class="job" (click)="store.dialog = { kind: 'create' }">{{ j.stage === 'hashing' ? 'Hashing' : 'Compressing' }} {{ j.name }}: {{ (j.done / j.total * 100).toFixed(1) }}%</button>
+      <span class="gap"></span>
+      <span>DHT: {{ s.dht_nodes }} {{ s.dht_nodes === 1 ? 'node' : 'nodes' }}</span>
+      <span>Disk: {{ s.disk_free | bytes }} free</span>
+      <span>D: {{ s.dl_speed_bps | speed: false }}  T: {{ s.downloaded | bytes }}</span>
+      <span>U: {{ s.ul_speed_bps | speed: false }}  T: {{ s.uploaded | bytes }}</span>
+    </ng-container>
+    <ng-template #connecting><span class="node">Connecting...</span></ng-template>
+  </footer>
+
+  <ng-container [ngSwitch]="store.dialog?.kind">
+    <app-add-url-dialog *ngSwitchCase="'add-url'" [initial]="initialMagnet"></app-add-url-dialog>
+    <app-add-dialog *ngSwitchCase="'add'"></app-add-dialog>
+    <app-create-dialog *ngSwitchCase="'create'"></app-create-dialog>
+    <app-remove-dialog *ngSwitchCase="'remove'"></app-remove-dialog>
+    <app-limits-dialog *ngSwitchCase="'limits'"></app-limits-dialog>
+    <app-label-dialog *ngSwitchCase="'label'"></app-label-dialog>
+    <app-preferences-dialog *ngSwitchCase="'preferences'"></app-preferences-dialog>
+    <app-about-dialog *ngSwitchCase="'about'"></app-about-dialog>
+  </ng-container>
+  <app-message-dialog *ngIf="store.notice"></app-message-dialog>
+
+  <ng-container *ngIf="store.menu as m">
+    <div class="menu-back" (mousedown)="store.menu = undefined" (contextmenu)="$event.preventDefault(); store.menu = undefined"></div>
+    <div class="menu" role="menu" [style.left.px]="menuLeft(m.x)" [style.top.px]="menuTop(m.y, m.items)">
+      <ng-container *ngFor="let i of m.items">
+        <button *ngIf="i; else separator" role="menuitem" [disabled]="i.disabled" [class.bold]="i.bold" (click)="choose(i)"><b>{{ i.checked ? '✓' : '' }}</b>{{ i.label }}</button>
+        <ng-template #separator><hr></ng-template>
+      </ng-container>
+    </div>
+  </ng-container>
 </ng-container>

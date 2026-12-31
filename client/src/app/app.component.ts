@@ -15,6 +15,12 @@ export class AppComponent {
   readonly initialMagnet: string;
   anonymousEnabled = false;
   visibleIp = '';
+
+  playerOnlyMode = false;
+  playerStreamUrl = '';
+  playerTitle = 'Connecting to swarm & fetching metadata...';
+  playerHash = '';
+
   @ViewChild('picker', { static: true }) private readonly picker!: ElementRef<HTMLInputElement>;
 
   readonly filters: { id: string; title: string; icon: string; color?: string }[] = [
@@ -30,11 +36,51 @@ export class AppComponent {
     const url = new URL(location.href);
     this.initialMagnet = url.searchParams.get('magnet') ?? '';
     if (this.initialMagnet) {
+      this.playerOnlyMode = true;
       url.searchParams.delete('magnet');
       history.replaceState(null, '', url.href);
-      this.store.dialog = { kind: 'add-url' };
+      void this.startVideoOnlyStream(this.initialMagnet);
     }
     void this.refreshAnonymous();
+  }
+
+  async startVideoOnlyStream(magnetUri: string): Promise<void> {
+    await this.store.attempt(async () => {
+      const added = await this.api.add({ uri: magnetUri.trim(), hold: false, sequential: true });
+      this.playerHash = added.info_hash;
+      this.store.selection = new Set([added.info_hash]);
+
+      for (let i = 0; i < 60; i++) {
+        const files = await this.api.files(added.info_hash);
+        if (files.length > 0) {
+          const video = files.find((f) => /\.(mp4|webm|mkv|mov)$/i.test(f.path)) ?? files[0];
+          const skipIndices = files.filter((f) => f.index !== video.index).map((f) => f.index);
+          if (skipIndices.length > 0) {
+            await this.api.prioritise(added.info_hash, skipIndices, 0);
+          }
+          await this.api.prioritise(added.info_hash, [video.index], 3);
+          this.playerTitle = video.path;
+          this.playerStreamUrl = this.api.streamUrl(added.info_hash, video.index);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      this.playerTitle = 'Timed out waiting for peer metadata.';
+    });
+  }
+
+  exitPlayerOnly(): void {
+    this.playerOnlyMode = false;
+    this.playerStreamUrl = '';
+  }
+
+  registerMagnetHandler(): void {
+    try {
+      navigator.registerProtocolHandler('magnet', `${location.origin}/?magnet=%s`, 'uTorrent Clone');
+      alert('Click the protocol icon (◊) in Chrome’s address bar and choose "Allow" so pasting any magnet: link opens the video player directly.');
+    } catch (e) {
+      alert(`Could not register protocol handler: ${(e as Error).message}`);
+    }
   }
 
   async refreshAnonymous(): Promise<void> {
@@ -107,8 +153,8 @@ export class AppComponent {
     return [
       { label: 'Preferences...', action: () => { this.store.dialog = { kind: 'preferences' }; } },
       { label: 'Copy Magnet URI for Selected Torrent', disabled: !hasSelection, action: () => void this.copySelectedMagnet() },
+      { label: 'Open Magnet Links with This Client', action: () => this.registerMagnetHandler() },
       { label: `Anonymous Mode (Tor SOCKS5)${this.visibleIp ? ' — ' + this.visibleIp : ''}`, checked: this.anonymousEnabled, action: () => void this.toggleAnonymous() },
-      { label: 'Open Magnet Links with This Client', action: () => navigator.registerProtocolHandler('magnet', `${document.baseURI}?magnet=%s`, document.title) },
       null,
       { label: 'Start All Torrents', disabled: !all.length, action: () => this.store.act('start', all) },
       { label: 'Pause All Torrents', disabled: !all.length, action: () => this.store.act('pause', all) },
